@@ -1,0 +1,1050 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sober | Write-ups</title>
+<meta name="description" content="How Sober runs Roblox&#x27;s x86-64 Android client natively on Linux. Eight documents reverse-engineered from a live process.">
+<link rel="stylesheet" href="../assets/site.css">
+</head>
+<body>
+<main class="wide article">
+
+  <nav class="tabs" aria-label="Sections">
+    <a href="../index.html">About</a>
+    <a href="../index.html#projects">Projects</a>
+    <a href="../write-ups.html" aria-current="page">Write-ups</a>
+  </nav>
+
+  <p class="corner-note">
+    <span>Report &middot; 8 documents</span>
+    <span>reverse-engineered from a live process</span>
+    <span>2026-11-27 &middot; Sober 1.8.0 &middot; x86-64 Linux</span>
+  </p>
+
+  <h1>Sober</h1>
+  <p class="lede">Reverse-engineering notes on VinegarHQ's Roblox runtime: a Flatpak app that runs Roblox's own x86-64 Android client natively on Linux, with a bionic ABI shim, a hand-rolled ELF loader, and a Vulkan extension that does not exist on this platform.</p>
+
+  <nav class="toc" aria-label="Contents">
+    <h2>Contents</h2>
+    <ol>
+      <li><div><a href="#doc-how-it-works">How flatpak run org.vinegarhq.Sober works</a><span class="blurb">The whole stack: an Android compatibility runtime, not an emulator.</span></div></li>
+      <li><div><a href="#doc-luau-engine">The Luau engine inside Sober — layout, offsets, and what actually blocks an executor</a><span class="blurb">Where Luau lives in libroblox.so, the offsets that matter, and what is closed.</span></div></li>
+      <li><div><a href="#doc-chunk-environment">exec/shim.lua — the chunk environment contract</a><span class="blurb">exec/shim.lua — the environment contract every user chunk is handed.</span></div></li>
+      <li><div><a href="#doc-live-injection">Live injection into a running Sober client</a><span class="blurb">Attaching to a running client, and the walls that hold when you try.</span></div></li>
+      <li><div><a href="#doc-capability-sandbox">Roblox capability sandbox (build 00ce2627)</a><span class="blurb">The Roblox capability mask that stops injected bytecode touching Instances.</span></div></li>
+      <li><div><a href="#doc-unc-level">UNC baseline and the level-6 target</a><span class="blurb">A measured UNC baseline against the level-6 target, and what caps it.</span></div></li>
+      <li><div><a href="#doc-rendering">Rendering, overlays, ESP, aimbot</a><span class="blurb">Drawing, overlays, ESP — the Roblox-UI route, and what Wayland rules out.</span></div></li>
+      <li><div><a href="#doc-network-death">The EAFNOSUPPORT kill switch — cause, evidence, fix</a><span class="blurb">The EAFNOSUPPORT kill switch: cause, evidence, fix.</span></div></li>
+    </ol>
+  </nav>
+
+<section class="chapter" id="doc-how-it-works">
+  <p class="chapter-meta">01 &middot; MAIN.md</p>
+<h2 id="how-flatpak-run-org-vinegarhq-sober-works">How <code>flatpak run org.vinegarhq.Sober</code> works</h2>
+<p>Reverse-engineered from a <strong>live process</strong> (not the shipped binaries) on 2026-11-27, Sober <strong>1.8.0</strong>, app commit <code>a611b86</code>, Flathub <code>stable</code>, runtime <code>org.gnome.Platform/x86_64/51</code>, Roblox Android client <strong>2.745.1142</strong> (<code>RobloxGitHash: 7180aa07a00420bbc6413c594cc8e1800dac0456</code>), host Arch Linux / KDE Wayland / AMD Radeon RADV (Mesa 26.2.5).</p>
+<p>Every claim below is tagged:</p>
+<ul><li><strong>[OBS]</strong> = directly observed in <code>/proc</code>, logs, or on disk during this investigation</li><li><strong>[INF]</strong> = inferred from observed structure, not directly proven</li><li><strong>[UNK]</strong> = not recoverable without ptrace/memory access (see §14)</li></ul>
+<hr>
+<h3 id="1-one-paragraph-answer">1. One-paragraph answer</h3>
+<p>Sober is <strong>not</strong> an emulator, not Wine, not a VM, and not an ARM translator. It is a <strong>Linux process that loads Roblox's own x86-64 Android native library (<code>libroblox.so</code>) into its own address space and implements the missing half of Android underneath it</strong> — a bionic-ABI <code>libc</code>/<code>libm</code>/<code>libdl</code>/<code>liblog</code>, the NDK surface (<code>libandroid</code>), <code>EGL</code>/<code>GLESv2</code>, <code>OpenSLES</code>, <code>OpenMAX AL</code>, <code>mediandk</code>, and a native reimplementation of the Android <em>Java</em> framework (JNI bridge) — so Roblox's Android client runs natively, at native speed, with a Vulkan (or GLES) swapchain pointed at a Wayland/X11 window. Everything above the syscall boundary is Roblox's real code. That is why it looks and performs like the desktop client: because it <em>is</em> the client's native code, compiled for Android, fed a Linux surface.</p>
+<p>Observed at sample time: <strong>3 processes, 75 threads, ~1.34 GB RSS, 10.4k VMAs.</strong></p>
+<hr>
+<h3 id="2-process-tree-and-entrypoint-chain">2. Process tree and entrypoint chain</h3>
+<p>The desktop entry is:</p>
+<pre><code>Exec=/usr/bin/flatpak run --branch=stable --arch=x86_64 --command=sober \
+     --file-forwarding org.vinegarhq.Sober -- @@u %u @@</code></pre>
+<p><code>export/bin/org.vinegarhq.Sober</code> is just a 2-line shell script wrapping <code>flatpak run</code>.</p>
+<p>Live tree at sample time <strong>[OBS]</strong>:</p>
+<pre><code>pid    ppid   rss       nlwp  comm
+383772  1441  2236 KB      -   bwrap  --args 77 -- sober --
+383781 383772 1464 KB      -   bwrap  --args 77 -- sober --
+383782 383781 22996 KB      1  sober   /proc/self/exe --      &lt;- supervisor, waits on 383788
+383788 383782 1.34 GB       75  Main    /proc/self/exe --      &lt;- THE GAME
+383800 383788 30448 KB      1  sober   /proc/self/exe --      &lt;- helper child</code></pre>
+<p>Key facts from that tree:</p>
+<ul><li><code>flatpak run</code> → <code>bwrap</code> (the sandbox launcher) → <code>/app/bin/sober</code>.</li><li><strong><code>sober</code> re-executes itself through <code>/proc/self/exe</code></strong> (<code>cmdline</code> literally reads <code>/proc/self/exe --</code>). The supervisor and the game are the <em>same binary image</em>, spawned as a child. The supervisor does nothing but <code>wait4()</code> on it (<code>wchan: do_waitsyscall</code>) <strong>[OBS]</strong>.</li><li>The game process renames its <code>comm</code> to <strong><code>Main</code></strong> — that is Roblox's own main thread naming, i.e. this process <em>is</em> the Roblox app shell, not a wrapper around it.</li><li>The game keeps the whole <code>sober</code> image mapped from <code>/memfd:sober</code> (anonymous file, inode 60197, ~7.6 MB) and has no dependency on the on-disk <code>/app/bin/sober</code> path once started <strong>[OBS]</strong>.</li><li>A third <code>sober</code> instance is forked <em>out of the game</em> (383800, 30 MB, 1 thread, 22 × 4 MB pre-reserved thread stacks). This is the UI/OS-service conduit — the log line <code>UIServicesConduit: will execute ui service binary</code> describes it <strong>[OBS + INF]</strong>.</li></ul>
+<hr>
+<h3 id="3-the-flatpak-sandbox-as-configured">3. The Flatpak sandbox as configured</h3>
+<p><code>metadata</code> <strong>[OBS]</strong>:</p>
+<pre><code class="language-ini">[Application]
+name=org.vinegarhq.Sober
+runtime=org.gnome.Platform/x86_64/51
+command=sober
+
+[Context]
+shared=ipc;network;
+sockets=fallback-x11;pulseaudio;wayland;
+devices=dri;
+features=devel;</code></pre>
+<p>Flatpak manifest <code>finish-args</code> <strong>[OBS]</strong> (from <code>flathub/org.vinegarhq.Sober</code>):</p>
+<div class="table-wrap"><table><thead><tr><th>flag</th><th>why</th></tr></thead><tbody><tr><td><code>--device=dri</code></td><td><code>/dev/dri/renderD128</code> — real GPU render node, non-negotiable for Vulkan</td></tr><tr><td><code>--allow=devel</code></td><td>ptrace/ptrace_scope exemption <strong>inside</strong> the sandbox — the game needs to self-debug/inject; manifest comment: "ptrace access inside the sandbox should be no big deal"</td></tr><tr><td><code>--share=ipc</code></td><td>shm / X11 perf / dmabuf</td></tr><tr><td><code>--share=network</code></td><td>game + VinegarHQ update service</td></tr><tr><td><code>--socket=wayland</code>, <code>--socket=fallback-x11</code></td><td>surface; Wayland preferred</td></tr><tr><td><code>--socket=pulseaudio</code></td><td>audio + mic (voice chat)</td></tr></tbody></table></div>
+<p>Runtime facts <strong>[OBS]</strong>: <code>NoNewPrivs: 1</code>, <code>Seccomp: 2</code> (filtered, 1 filter), uid/gid 1000, caps all zero, <code>XDG_*</code> redirected to <code>~/.var/app/org.vinegarhq.Sober</code>.</p>
+<p>Mounted inside the sandbox (from <code>/proc/383788/mountinfo</code>): <code>/app</code>, <code>/usr</code>, the GL runtime (<code>/usr/lib/x86_64-linux-gnu/GL/default</code>), <code>codecs-extra</code>, host theme, <code>/run/host/fonts</code>, per-app <code>/usr/lib/x86_64-linux-gnu/*</code> ld.so.conf entries, <code>/proc</code>, <code>/sys/{class,bus,dev}</code>, <code>/dev/dri</code>, Wayland socket. No <code>/bin</code>, no <code>/tmp</code> sharing with host, no home except the per-app dir.</p>
+<p>There is <strong>no <code>--filesystem=home</code></strong> and no <code>--device=all</code>. Input devices reach the game through SDL3/libinput on the Wayland/X11 seat, and gamepads through explicit hidraw permission (<code>allow_gamepad_permission</code>) rather than a blanket device grant <strong>[OBS config + INF]</strong>.</p>
+<hr>
+<h3 id="4-what-it-downloads-and-where-it-puts-it">4. What it downloads and where it puts it</h3>
+<p>First launch logs <strong>[OBS]</strong> (from <code>data/sober/sober_logs/2026-11-11_19-30-30.log</code>):</p>
+<pre><code>info: state:   wants_bundle_install: yes
+info: state:   do_package_install: yes
+info: state: downloading Roblox from update service...
+info: download: will download resource to file .../packages/x86_64/com.roblox.client/base.apk
+info: download: downloaded resource to file  ... base.apk
+info: download: will download resource to file .../split_config.x86_64.apk
+info: state: installed Roblox using update service</code></pre>
+<ul><li>The APK is <strong>not</strong> redistributed in the Flatpak. Sober fetches it at runtime from <code>https://sober.vinegarhq.org/...</code> ("update service"). The Flathub build only ships <code>sober</code>, <code>sober_services</code>, <code>libloader.so</code>, <code>libbadcpu.so</code> (~18 MB installed) <strong>[OBS]</strong>.</li><li>If that service (or DNS) is unreachable, launch is <strong>fatal</strong>: <code>Failed to fetch remote manifest required for operation.</code> — Sober cannot start offline on a cold cache <strong>[OBS]</strong>.</li><li>A <strong>remote app manifest</strong> fetched on every boot controls <code>app_settings</code> / flags, e.g. <code>{"app_settings":{"FFlagUIGpuGradient12":false,"FIntAutomaticDRSHundredthPercent":0},"r1":1,"u":1}</code> <strong>[OBS]</strong>.</li></ul>
+<h4 id="package-contents-verified-by-unzipping-not-assumed">Package contents (verified by unzipping, not assumed)</h4>
+<p><code>base.apk</code> — 104.5 MB, 2370 entries: <code>AndroidManifest.xml</code>, <strong>3 × <code>classes.dex</code></strong>, 599 <code>assets/</code> (incl. <code>assets/ExtraContent/LuaPackages/...</code>, fonts, sprites), 1526 <code>res/</code>. → the Java/Kotlin app + all Lua LOD assets live here.</p>
+<p><code>split_config.x86_64.apk</code> — 53.7 MB: the native side.</p>
+<div class="table-wrap"><table><thead><tr><th>member</th><th>size</th></tr></thead><tbody><tr><td><code>lib/x86_64/libroblox.so</code></td><td><strong>116,461,944 B</strong> — the whole engine</td></tr><tr><td><code>lib/x86_64/libbacktrace-native.so</code></td><td>5.9 MB</td></tr><tr><td><code>lib/x86_64/libzstd-jni-1.5.7-6.so</code></td><td>726 KB</td></tr><tr><td><code>lib/x86_64/librenderscript-toolkit.so</code></td><td>385 KB</td></tr><tr><td><code>lib/x86_64/libimage_processing_util_jni.so</code></td><td>49 KB</td></tr><tr><td><code>lib/x86_64/libdatastore_shared_counter.so</code></td><td>6 KB</td></tr><tr><td><code>lib/x86_64/libtrampoline.so</code></td><td>4.9 KB</td></tr><tr><td><code>lib/x86_64/libsurface_util_jni.so</code></td><td>4.9 KB</td></tr></tbody></table></div>
+<p><code>libroblox.so</code> header <strong>[OBS]</strong>: <code>ELF 64-bit LSB shared object, x86-64, for Android 26, built by NDK r28c, SONAME [libroblox.so], stripped</code>.</p>
+<p><strong>This is the load-bearing fact of the entire design</strong>: Roblox ships a real <strong>x86-64</strong> Android build. No instruction translation, no JIT, no ARM64 emulation is required on an AMD64 host. Sober's job is ABI + framework compatibility, not CPU emulation.</p>
+<hr>
+<h3 id="5-where-the-files-live-at-runtime">5. Where the files live at runtime</h3>
+<pre><code>~/.var/app/org.vinegarhq.Sober/
+├── config/sober/config.json          # user settings (hand-editable, JSON)
+├── data/sober/
+│   ├── packages/x86_64/com.roblox.client/{base,split_config.x86_64}.apk
+│   ├── assets/{content,ExtraContent,android,asset_overlay,
+│   │           ota_rbxm_decompressed_cache/, UniversalApp_cache, ixp_cache_random_id}
+│   ├── appData/                      # Roblox's own "app data dir"
+│   │   ├── ClientSettings/IxpSettings.json
+│   │   ├── GlobalBasicSettings_13.xml, frm.cfg, AnalysticsSettings.xml
+│   │   ├── rbx-storage.db (+ -wal), rbx-storage/, rbx-storage-sc/
+│   │   ├── LocalStorage/, OTAPatchBackups/, logs/
+│   ├── cookies                       # 989 B session cookie jar
+│   ├── state                         # JSON: app_version, roblox_uid, onboarding flags
+│   ├── sober_logs/YYYY-MM-DD_HH-MM-SS.log + latest.log symlink
+│   └── exe/ (empty until a manual binary install)
+├── cache/sober/{http,rbx-storage/&lt;2-hex&gt;/…,shadercachevk.bin,wob/,raknet/,
+│                sounds,videos,ContentProvider_3,…}
+└── .ld.so/&lt;sha256&gt; + active symlink    # pre-built glibc ld.so.cache</code></pre>
+<ul><li><code>state</code> <strong>[OBS]</strong> carries <code>app_version: "2.745.1142"</code>, <code>roblox_uid</code>, <code>r1_enabled</code>, <code>has_seen_onboarding</code>, <code>graphics_oom_workaround_stage</code>.</li><li><code>.ld.so/&lt;hash&gt;</code> is a <strong><code>glibc-ld.so.cache1.1</code> binary</strong> (652 libs) — Sober caches the sandbox's ldconfig output to avoid rescanning <code>/usr/lib</code> on every dlopen <strong>[OBS]</strong>.</li><li><code>cookies</code> is the shared login: <code>sober_services</code> writes it, the game reads it.</li></ul>
+<hr>
+<h3 id="6-the-core-a-bionic-abi-shim-in-process">6. The core: a bionic ABI shim, in-process</h3>
+<p><code>readelf -d libroblox.so</code> <strong>[OBS]</strong>:</p>
+<pre><code>NEEDED  libandroid.so   liblog.so   libOpenMAXAL.so   libmediandk.so
+NEEDED  libGLESv2.so    libEGL.so   libOpenSLES.so
+NEEDED  libdl.so        libm.so     libc.so
+SONAME  libroblox.so</code></pre>
+<p><strong>None of those files exist anywhere on disk or in <code>maps</code>.</strong> In the live process, the only Android-side image is:</p>
+<pre><code>7fc18a61e000-7fc190f67000 r-xp  105.3 MB  00:01 58253  /memfd: (deleted)   &lt;- libroblox.so code
+7fc190f6a000-7fc191462000 r--p   68.6 MB  00:01 58253  /memfd: (deleted)   &lt;- rodata
+7fc191465000-7fc191537000 rw-p    7.0 MB  00:01 58253  /memfd: (deleted)   &lt;- data/bss</code></pre>
+<p>So <code>libroblox.so</code> is loaded from an <strong>anonymous in-memory file</strong> (its split-APK zip entry streamed into a <code>memfd</code> at startup) and its imports are resolved against code that already lives in the <code>sober</code> process. The Android "libraries" are therefore <strong>shims inside the runtime</strong>, not files.</p>
+<h4 id="the-exact-api-surface-it-has-to-provide">The exact API surface it has to provide</h4>
+<p>Parsed <code>libroblox.so</code>'s <code>.dynsym</code> directly (1183 symbols, <strong>587 undefined</strong>, 554 PLT entries). The undefined set is the compatibility contract. Highlights:</p>
+<div class="table-wrap"><table><thead><tr><th>class</th><th>symbols (observed)</th></tr></thead><tbody><tr><td>bionic libc internals</td><td><code>__sF</code> (bionic's <code>FILE</code> array), <code>__errno</code>, <code>__FD_SET_chk</code>/<code>__FD_CLR_chk</code>/<code>__FD_ISSET_chk</code>, <code>__memcpy_chk</code>/<code>__strcpy_chk</code>/<code>__vsnprintf_chk</code>…, <code>__cxa_atexit</code>, <code>__register_atfork</code>, <code>__stack_chk_fail</code>, <code>__system_property_get</code>, <code>__ctype_get_mb_cur_max</code>, <code>mallinfo</code>, <code>gettid</code>, <code>android_set_abort_message</code>, <code>__assert</code></td></tr><tr><td>NDK / libandroid (59)</td><td><code>ANativeWindow_{acquire,release,fromSurface,getWidth,getHeight}</code>, <code>AAssetManager_{fromJava,open}</code>, <code>AAsset_{getBuffer,getLength,openFileDescriptor,close}</code>, <code>AConfiguration_*</code>, <code>ALooper_{prepare,acquire,release,addFd,removeFd,pollOnce,forThread}</code>, <code>AHardwareBuffer_{acquire,release}</code>, <code>AImageReader_*</code>, <code>AImage_*</code>, <code>AMediaCodec_*</code>, <code>AMediaFormat_*</code></td></tr><tr><td>EGL / GLES2 (91)</td><td><code>eglCreateWindowSurface</code>, <code>eglSwapBuffers</code>, <code>eglGetDisplay</code>, <code>eglSwapInterval</code>, <code>glCompressedTexImage2D</code>, <code>glDrawElements</code>, …</td></tr><tr><td>OpenSL ES / OpenMAX AL / mediandk</td><td><code>sl[A-Z]*</code> symbols via <code>libOpenSLES.so</code>; codec/extractor/format API via <code>libmediandk.so</code>; <code>libOpenMAXAL.so</code></td></tr><tr><td>logging</td><td><code>__android_log_print</code>, <code>__android_log_write</code>, <code>__android_log_buf_write</code>, <code>__android_log_assert</code></td></tr><tr><td>host-plumbing</td><td><code>fork</code>, <code>execv/execve</code>, <code>ptrace</code>, <code>dlopen/dlsym/dl_iterate_phdr</code>, <code>syscall</code>, <code>prctl</code>, <code>madvise</code>, <code>memfd</code>-adjacent calls</td></tr><tr><td>loader marker</td><td><code>__start_ls_rbx_dyninit1</code> / <code>__stop_ls_rbx_dyninit1</code> — a custom init-array section the shim's loader walks to run constructors</td></tr></tbody></table></div>
+<p>That marker plus <code>dl_iterate_phdr</code> is the signature of <strong>hand-rolled ELF loading</strong> — glibc's <code>ld.so</code> never sees this library.</p>
+<h4 id="what-that-means">What that means</h4>
+<ul><li><strong>No JVM, no ART, no Dalvik.</strong> Only <code>classes.dex</code> exists on disk; there is no <code>libart.so</code>, no <code>libdvm</code>, no dex2oat, no JIT arena (<code>rwx</code> mappings in the game: <strong>0</strong>) <strong>[OBS]</strong>. The Java layer's <em>behaviour</em> is reimplemented natively by Sober and exposed to <code>libroblox.so</code> as JNI: live log tags <code>JNIMain</code>, <code>rbx.JNIRobloxSettings</code>, <code>rbx.jni</code>, <code>JNIAppBridge</code>, <code>nativeAppBridgeV2UpdateSurfaceAppWithPlatformParams</code>, <code>android_set_abort_message</code> <strong>[OBS]</strong>.</li><li>The <code>android.*</code> / <code>com.roblox.client.*</code> Kotlin code that Roblox's native code calls into is provided by this shim; the game does not know it is not on Android.</li><li><strong>Nothing is emulated at the CPU level.</strong> <code>libbadcpu.so</code> exists for one narrow job (next §).</li></ul>
+<hr>
+<h3 id="7-the-loader-libloader-so">7. The loader: <code>libloader.so</code></h3>
+<p><code>libloader.so</code> (4 MB, Rust) is the ELF loader + Android environment setup <strong>[OBS + INF]</strong>:</p>
+<ul><li>Rust <code>goblin</code> crate strings present (<code>goblin::elf::dynamic</code>, "Failed to parse section headers", "Malformed section header", GNU hash parsing).</li><li>Imports confirm loader/spawn duties: <code>mmap64</code>, <code>mprotect</code>, <code>munmap</code>, <code>__tls_get_addr</code>, <code>dl_iterate_phdr</code>, <code>dladdr</code>, <code>dlopen</code>, <code>fork</code>, <code>execvp</code>, <code>posix_spawnp</code>, <code>chroot</code>, <code>setuid</code>, <code>setgid</code>, <code>setgroups</code>, <code>setpgid</code>, <code>setsid</code>, <code>pidfd_spawnp</code>, <code>epoll_*</code>, <code>eventfd</code>, <code>pipe2</code>, <code>sigaction</code>, <code>pthread_*</code>, <code>getauxval</code>.</li><li>It is a <code>DT_NEEDED</code> of <code>sober</code> and itself <code>DT_NEEDED</code>s <code>libbadcpu.so</code> → both are in the game's address space from the first instruction:</li></ul>
+<pre><code>/app/bin/libbadcpu.so   0x7fc2ac042000 … (r--/r-x/rw-)
+/app/bin/libloader.so   0x7fc2ad000000 … (r--/r-x/rw-, 2.2 MB rw- data)</code></pre>
+<p>Sequence, as reconstructed from symbols + log timing <strong>[INF, strongly supported]</strong>:</p>
+<ol><li>Read <code>split_config.x86_64.apk</code>, stream <code>libroblox.so</code> into a <code>memfd</code>, <code>mmap</code> it.</li><li>Relocate it (DT_RELA + 554 PLT slots) against the shim's symbol table.</li><li>Set up TLS (<code>__tls_get_addr</code> is imported by the loader for exactly this reason).</li><li>Walk <code>__start_ls_rbx_dyninit1</code>…<code>__stop_ls_rbx_dyninit1</code> and run constructors.</li><li><code>fork</code>/<code>posix_spawn</code> the game child (uid/gid/pgroup/session set, chroot path exists but is not used inside Flatpak), pass the control channel, hand over execution.</li><li>Stay resident as epoll/eventfd supervisor; forward surfaces and app-interface events.</li></ol>
+<p>Note: <code>sober</code> itself imports <code>ptrace</code> — consistent with the process being deliberately <code>PR_SET_DUMPABLE</code>-hostile and self-inspecting, which is exactly why its rodata and <code>/proc/pid/mem</code> are unreadable to outsiders (§14) <strong>[OBS + INF]</strong>.</p>
+<h4 id="libbadcpu-so-the-only-emulation-in-the-stack"><code>libbadcpu.so</code> — the only "emulation" in the stack</h4>
+<p>390 KB Rust library. Behaviour <strong>[OBS + INF from imports/strings/plan]</strong>:</p>
+<ul><li>Installs a <code>SIGILL</code> handler. The game's <code>SigCgt</code> includes <strong>SIGILL</strong> (<code>0x…400a</code> = SIGINT, SIGILL, SIGTERM, + RT) — the handler is live in the game process, not the supervisor <strong>[OBS]</strong>.</li><li>On a trapped instruction it decodes it, emulates the result, and advances <code>RIP</code>.</li><li>It is a <em>feature-gap</em> patcher (POPCNT/MOVBE/LZCNT/TZCNT/ANDN/BLSI/BLSMSK/BLSR class), not a CPU emulator. Hard floor: SSE4.1/SSE4.2 (matches the VinegarHQ requirement to <code>grep sse4_1 /proc/cpuinfo</code>).</li><li>Its presence explains why Sober refuses to run on pre-2008 x86-64 and why ARM64 support was dropped: on ARM there is no Roblox x86 code to signal-trap into.</li></ul>
+<hr>
+<h3 id="8-graphics">8. Graphics</h3>
+<p>Observed in the live process and log <strong>[OBS]</strong>:</p>
+<pre><code>/dev/dri/renderD128                              (Mesa RADV, render node)
+/usr/lib/x86_64-linux-gnu/GL/default/lib/libvulkan.so.1.4.357
+                              .../libvulkan_radeon.so  (+ libLLVM.so.22.1, libdrm_amdgpu)
+                              .../libvulkan_lvp.so     (+ libLLVM)  &lt;- loaded then rejected
+                              .../libVkLayer_MESA_device_select.so</code></pre>
+<p>Log sequence:</p>
+<pre><code>window: Will load Vulkan libs
+window: Will create window; create_hidpi=false, create_vulkan=true, create_opengl=false
+[FLog::Graphics] Vulkan: Using extension: VK_KHR_surface
+[FLog::Graphics] Vulkan: Using extension: VK_KHR_get_physical_device_properties2
+[FLog::Graphics] Vulkan: Using extension: VK_KHR_android_surface     &lt;-- the trick
+[FLog::Graphics] Vulkan: Device llvmpipe … is emulated, skipping       (lavapipe filtered)
+[FLog::Graphics] VULKAN heapIndex = 0/1 … unifiedMemory = false
+[FLog::Graphics] Vulkan Device: AMD Radeon Graphics (RADV RENOIR)
+[FLog::Graphics] Vulkan: swapchain images 4 present mode 0 format 44 size 1366x694
+vulkan: create swapchain with w 1366 h 694</code></pre>
+<p>How it works <strong>[OBS + INF]</strong>:</p>
+<ol><li>Sober creates the real window itself (Vulkan libs loaded via <code>volk</code>, aka a private loader, before any Roblox code runs — <code>window:</code> log lines come from Sober, not Roblox).</li><li>It publishes an instance/device whose extension list includes <strong><code>VK_KHR_android_surface</code></strong>, a Vulkan extension that does not exist on Linux. Sober synthesises it so Roblox's Android renderer — which only knows <code>vkCreateAndroidSurfaceKHR</code> — gets a real swapchain on a Wayland surface.</li><li><code>ANativeWindow_fromSurface</code> (imported by <code>libroblox.so</code>) returns Sober's surrogate window object; <code>ANativeWindow_getWidth/getHeight</code> feed it the real window size.</li><li>Buffers are shared as dmabuf: <code>memfd:lp_dma_buf</code>, <code>memfd:kwin-dmabuf-feedback-table</code>, <code>wl_cursor_surfa</code> thread — native Wayland presentation, no XWayland copy <strong>[OBS]</strong>.</li><li>Shader/pipeline caches are Sober-managed on disk: <code>cache/sober/shadercachevk.bin</code> (414 KB here) plus Mesa's <code>mesa_shader_cache/</code>, <code>radv_builtin_shaders/</code> <strong>[OBS]</strong>.</li><li>Fallback: <code>config.json → use_opengl: true</code> switches to <code>libEGL</code>/<code>libGLESv2</code> (<code>libGLdispatch</code>, <code>libGLESv2</code> are mapped) — the shim's EGL layer on Mesa.</li><li>Android texture formats: log <code>vulkan: using emulated fast ETC2 support</code> — Sober advertises ETC2 support and decompresses/handles it host-side (hence <code>detex</code>).</li></ol>
+<p>Device spoofing: <code>device_params_impls$json</code> reports a synthetic Android device profile (<code>device_memory_mib</code>, <code>is_low_ram_device</code>) computed from the host, and <code>graphics_optimization_mode</code> (<code>quality|balanced|performance</code>) steers the OTA client-settings patch that Roblox downloads.</p>
+<hr>
+<h3 id="9-audio-and-media">9. Audio and media</h3>
+<ul><li><code>--socket=pulseaudio</code>; the shim exposes <code>OpenSLES</code> + <code>AAudio</code>/<code>libOpenSLES.so</code>; log shows <code>[FLog::Audio] InputDevice 0: Android audio output(...) 48000/2/4</code> and threads <code>PulseMainloop</code>, <code>PulseHotplug</code>, <code>SDLAudioP15</code> <strong>[OBS]</strong>.</li><li>Media: <code>AMediaCodec_*</code>, <code>AMediaFormat_*</code>, <code>AMediaExtractor</code>, <code>AImageReader_*</code>, <code>AHardwareBuffer_*</code> are all imported by <code>libroblox.so</code> and implemented by the shim; the game's <code>VideoThreadPool</code> threads and <code>cache/sober/videos/</code> show the pipeline in use (screen recording / Moments / video capture), plus <code>VideoScreenCaptureService</code> self-test JSON in the log <strong>[OBS]</strong>.</li><li>Voice chat rides the same Pulse connection (the manifest notes mic access).</li></ul>
+<h3 id="10-input">10. Input</h3>
+<ul><li>Sober links <strong>SDL3</strong> (its own build: SDL3 backend JSON blobs for wayland/x11/vulkan are embedded) and <code>libusb_event</code> / <code>--usb-list</code> extra args <strong>[OBS]</strong>.</li><li>Android input is reconstructed for the guest: <code>ALooper_addFd</code>, <code>AInputQueue</code>, <code>AKeyEvent</code>/<code>AMotionEvent</code> equivalents, plus <code>glViewTextBoxFocused()/FocusLost()</code> JNI callbacks that the shim raises so Roblox opens/closes the soft-keyboard path (logged by <code>rbx.input</code>) <strong>[OBS]</strong>.</li><li><code>touch_mode: off|on|fake-off</code>, <code>allow_gamepad_permission</code>, <code>enable_mobile_home_screen</code>, <code>use_console_experience</code> are Sober-side switches that change <em>what device class</em> Roblox thinks it is running on — implemented by lying to the shim's configuration/device reports, not by modifying Roblox <strong>[OBS config + INF]</strong>.</li></ul>
+<h3 id="11-networking-assets-cache">11. Networking, assets, cache</h3>
+<ul><li>Guest HTTP goes through its own stack over the shim's <code>socket/connect/sendmsg/recvmsg/ getaddrinfo</code> (bionic API names), and Roblox's CURL-based client logs <code>CURLOPT_ERRORBUFFER</code>, <code>RakNet</code>, <code>HttpClient</code>, <code>BatchAssetApi</code>, <code>RBX IoEvLoop</code>, <code>RBX IO</code> threads <strong>[OBS]</strong>.</li><li>Live session evidence of the game's own transport: <code>[FLog::Network] binding socket on inaddr_any:0</code>, <code>WebSocketTraceError ws: 0 url: http://10.110.101.222:5052</code> (a LAN game server), <code>[FLog::SessionL2ValidationHelper] onSessionHeartbeat</code> every 20 s <strong>[OBS]</strong>.</li><li>Asset pipeline: <code>rbx-storage.db</code> (SQLite, ~9.7 MB) + <code>rbx-storage/&lt;2-hex&gt;/</code> content-addressed blobs (258 dirs) + <code>cache/sober/http</code>, <code>http-wob</code>, <code>wob/</code>, <code>ContentProvider_3/</code>, <code>TemporaryCageMeshProvider/</code> <strong>[OBS]</strong>.</li><li>The APK itself is a live asset source: the game maps <code>base.apk</code> read-only and pulls entries through <code>AAssetManager_*</code> — observed <code>mmap</code> of <code>.../com.roblox.client/base.apk</code> at file offset <code>0x0637e000</code>, <code>r--s</code> <strong>[OBS]</strong>.</li><li>OTA: <code>DataModelPatchConfigurer</code> downloads <code>UniversalApp.rbxm</code> / <code>InExperience.rbxm</code> patches, caches them in <code>assets/ota_rbxm_decompressed_cache/&lt;assetId&gt;/</code>, polls every 3600 s <strong>[OBS]</strong>.</li></ul>
+<h3 id="12-login-cookies-and-the-ui-split">12. Login, cookies, and the UI split</h3>
+<p>Three layers, clearly separated in the live data:</p>
+<div class="table-wrap"><table><thead><tr><th>layer</th><th>who provides it</th><th>evidence</th></tr></thead><tbody><tr><td>Roblox login page (web)</td><td><strong><code>sober_services</code></strong> — GTK4 + libadwaita + <strong>WebKitGTK 6</strong> (<code>libwebkitgtk-6.0</code>, <code>libjavascriptcoregtk-6.0</code>, <code>libsoup-3</code>), message handler <code>RobloxWKHybrid</code>, command <code>executeRoblox</code>, <code>AdwNavigationView</code> onboarding + settings</td><td>binary deps + <code>sober_services</code> runs on first launch only</td></tr><tr><td>Session cookie</td><td>plaintext <code>data/sober/cookies</code> (989 B), or libsecret if <code>use_libsecret: true</code></td><td>file on disk</td></tr><tr><td>In-game UI (home, avatar, games)</td><td><strong>Roblox itself</strong> — Lua <code>UniversalApp.rbxm</code> / <code>rbxasset://places/Mobile.rbxl</code>, i.e. the Android client's own UI</td><td>log <code>Loading rbxasset://places/Mobile.rbxl</code>, <code>setAssetFolder .../assets/content/</code></td></tr></tbody></table></div>
+<p>So "Sober's UI" is really only the <em>login/settings</em> window; everything else you interact with is Roblox's Android UI running natively, optionally forced into desktop layout (<code>enable_mobile_home_screen: false</code> by default).</p>
+<h3 id="13-lifecycle-what-actually-happens-from-exec-to-gameplay">13. Lifecycle — what actually happens from exec to gameplay</h3>
+<p>From the live log of the running session <strong>[OBS]</strong>, with deltas in ms:</p>
+<pre><code>logging_started 181          # log file + app tag s0128-20136-x86_64-gnu
+init_app_info 0.03           # CPU model, OS release, desktop (KDE/Wayland)
+runtime_handler 119          # runtime selection/prep
+update_flags_from_remote_manifest 0.03
+state: using manifest object {...,"r1":1,"u":1}
+fs_init 55                   # resolve ~/.var paths
+check_security 155           # integrity / tamper checks
+core_runtime 0.07 → app_core 97
+devices_init 303             # GPU/audio/input enumeration
+global_window_init 0.01
+window: Will load Vulkan libs → create window (vulkan=true, opengl=false)
+gamemode_init 95             # libgamemode.so mapped, GameMode requested
+interface_init 2.8
+JNIMain: TelemetryProtocol::setProcessTimeOverride
+device_params_impls$json {...,"is_low_ram_device":false}
+Roblox: [FLog::AndroidGLView] nativeInitClientSettings
+Roblox: [FLog::ClientRunInfo] RobloxChannel = production
+state: Applying remote app settings override: FFlagUIGpuGradient12=false
+lifecycle: interface_start 203          # &lt;- guest shim brings the app shell up
+Roblox: Vulkan android-surface path, swapchain created
+lifecycle: pre_main_loop 145 → enter_main_loop
+app_interface$json {"place_id":"0","type":"game_loaded"}
+app_interface$json {"type":"will_handle_app_startup"} → {"did_handle_app_startup"}
+app_interface$json {"type":"will_handle_start_game"}  → {"did_handle_start_game"}
+app_interface$json {"place_id":"18667984660","type":"game_loaded"}</code></pre>
+<p><code>app_interface$json</code> is Sober's own <strong>event bus</strong> between the game process and the conduits (UI, URI handling, window manager) — newline-delimited JSON, one event per line, exactly the "interface" a desktop client shell would expose to an OS <strong>[OBS]</strong>.</p>
+<p>Roblox-side stage machine visible in the log: <code>Native</code> → <code>UGCGame</code>, with <code>nativeAppBridgeV2UpdateSurfaceAppWithPlatformParams</code> / <code>...UpdateSurfaceGameWithPlatformParams</code> calls each time the surface changes <strong>[OBS]</strong>.</p>
+<hr>
+<h3 id="14-thread-model-live-75-threads-in-main">14. Thread model (live, 75 threads in <code>Main</code>)</h3>
+<div class="table-wrap"><table><thead><tr><th>thread name</th><th>count</th><th>meaning</th></tr></thead><tbody><tr><td><code>Main</code></td><td>16</td><td>Roblox app shell / JNI main, per-surface, data-model</td></tr><tr><td><code>RBX Worker A…L</code></td><td>12</td><td>engine job system (FIFO workers)</td></tr><tr><td><code>exe:disk$0…3</code></td><td>4</td><td>Lua TaskScheduler "exe:disk" pools</td></tr><tr><td><code>sober</code></td><td>~7</td><td>Rust runtime threads (loader/IO/conduit)</td></tr><tr><td><code>RBX IoEvLoop 0</code>, <code>RBX IO</code></td><td>3</td><td>transport event loops</td></tr><tr><td><code>HttpClient</code>, <code>HttpThreadPool</code>, <code>BatchAssetApi</code></td><td>5</td><td>asset/HTTP</td></tr><tr><td><code>DynamicFastVar</code></td><td>1</td><td>FFlag fast-variable manager (RCU-ish)</td></tr><tr><td><code>FlaggedThread</code></td><td>1</td><td>deferred flag cache writer</td></tr><tr><td><code>wl_cursor_surfa</code>, <code>PulseMainloop</code>, <code>PulseHotplug</code>, <code>libusb_event</code>, <code>SDLTimer</code>, <code>SDLAudioP15</code></td><td>6</td><td>Sober's SDL3/Wayland/Pulse/libusb host threads</td></tr><tr><td><code>VideoThreadPool</code></td><td>2</td><td>capture/encode</td></tr></tbody></table></div>
+<p>CPU distribution at sample time (jiffies, user+sys): <code>Main</code> 4801, <code>RBX Worker C</code> 4524, <code>RBX Worker A</code> 1696, <code>RBX Worker B</code> 1621 — i.e. render + job system dominate, as expected from a real engine <strong>[OBS]</strong>.</p>
+<p>Memory at sample time <strong>[OBS]</strong>: <code>Rss 1.34 GB</code> (<code>Pss_Anon 1.15 GB</code>, <code>Pss_File 50 MB</code>, <code>Private_Dirty 1.25 GB</code>), <code>[heap]</code> 81 MB, two <strong>1 GB <code>[anon:mimalloc]</code> reservations</strong> (mimalloc arenas — Roblox's own allocator, <code>mi_option_arena_reserve=1048576</code> in the log), 10,413 VMAs.</p>
+<hr>
+<h3 id="15-reading-it-live-the-commands-that-produced-this">15. Reading it live — the commands that produced this</h3>
+<pre><code class="language-bash"># tree + identity
+ps -eo pid,ppid,rss,nlwp,comm,args --forest | grep -A3 bwrap
+
+# what the game process really has mapped
+awk '{print $6}' /proc/&lt;pid&gt;/maps | grep -v '^$' | sort -u
+grep -E 'memfd|apk|\.so' /proc/&lt;pid&gt;/maps
+
+# component sizes per region class
+awk '{split($1,a,"-"); sz=strtonum("0x"a[2])-strtonum("0x"a[1]); print sz, $6}' /proc/&lt;pid&gt;/maps \
+  | sort -rn | head
+
+# thread names
+for t in /proc/&lt;pid&gt;/task/*; do cat $t/comm; done | sort | uniq -c | sort -rn
+
+# live behaviour
+tail -f ~/.var/app/org.vinegarhq.Sober/data/sober/sober_logs/latest.log
+cat /proc/&lt;pid&gt;/smaps_rollup
+cat /proc/&lt;pid&gt;/status          # Seccomp, NoNewPrivs, SigCgt (SIGILL handler present)
+cat /proc/&lt;pid&gt;/mountinfo       # what the sandbox exposes
+
+# ELF facts without section headers
+readelf -d libroblox.so | grep NEEDED
+# .dynsym via PT_DYNAMIC/DT_GNU_HASH (section headers are stripped from Sober's own bins)</code></pre>
+<p><strong>What is <em>not</em> reachable from outside</strong> <strong>[OBS]</strong>:</p>
+<pre><code>/proc/&lt;pid&gt;/mem      -&gt; EACCES
+/proc/&lt;pid&gt;/fd       -&gt; EACCES
+/proc/&lt;pid&gt;/environ  -&gt; EACCES
+/proc/&lt;pid&gt;/io       -&gt; EACCES
+/proc/&lt;pid&gt;/syscall  -&gt; EACCES</code></pre>
+<p>Reason (<strong>corrected after a direct test, see <code><a href="#doc-luau-engine">Local_lua_engine.md</a></code> §5</strong>): ancestry is <em>not</em> the blocker. Even as the direct parent of the game process, <code>PTRACE_ATTACH</code> returns <code>EPERM</code> and <code>/proc/&lt;pid&gt;/{mem,environ,fd}</code> are denied, because the game is <strong><code>dumpable=0</code></strong> — its <code>/proc/&lt;pid&gt;/fd</code> is owned by <code>root:root</code>, which is the kernel's signature for that state. Only a process holding <code>CAP_SYS_PTRACE</code> in the initial user namespace can attach to a non-dumpable process, and the Flatpak sandbox has every capability set empty. Its <code>.rodata</code> is also obfuscated/encrypted on disk — <code>strings</code> yields almost nothing (<code>vulkan</code>: 3 hits in 7.6 MB), which is why every string in this document came from <strong>logs, <code>/proc</code>, the APK, or config</strong>, never from disassembling Sober.</p>
+<p>So a descendant relationship is necessary but <strong>not sufficient</strong>:</p>
+<pre><code class="language-bash">flatpak run --command=sh org.vinegarhq.Sober   # inside sandbox, --allow=devel
+  ./sober &amp;                                    # our child -- still EPERM on attach</code></pre>
+<p>Memory-level access (shim symbol table, real relocation targets, decrypted rodata) needs one of: root / <code>CAP_SYS_PTRACE</code>, or a supported in-process injection point. Both <code>LD_PRELOAD</code> and APK patching were tested and are closed — <code><a href="#doc-luau-engine">Local_lua_engine.md</a></code> §5 has the receipts.</p>
+<hr>
+<h3 id="16-correcting-the-popular-claims">16. Correcting the popular claims</h3>
+<p>Third-party write-ups (e.g. the <code>sober-oss</code> notes) claim Sober "translates the Android ARM64 binary to x86-64 using a Dalvik/ART-like layer" and that <code>libloader.so</code> performs <code>chroot</code>/<code>setuid</code> sandboxing of a forked Roblox binary. What the live process shows:</p>
+<div class="table-wrap"><table><thead><tr><th>claim</th><th>reality</th></tr></thead><tbody><tr><td>"ARM64 → x86-64 binary translation"</td><td>No. <code>libroblox.so</code> is an <strong>x86-64</strong> Android build (NDK r28c). Nothing translates instructions.</td></tr><tr><td>"Dalvik/ART layer translating dex"</td><td>No ART/Dalvik is loaded; no <code>rwx</code>/JIT mappings exist. <code>classes.dex</code> ships in the APK but is <strong>not</strong> executed — the Java layer is natively reimplemented as JNI stubs.</td></tr><tr><td>"forks a child and chroots it"</td><td>It forks/execs <strong>itself</strong> (<code>/proc/self/exe</code>), and inside Flatpak the chroot path is moot — bwrap already sandboxes. <code>libloader</code> does import <code>chroot/setuid</code>, so the standalone path exists, but the running configuration is Flatpak's.</td></tr><tr><td>"emulates missing CPU features (AVX)"</td><td>Only feature-gap instructions, via <code>SIGILL</code> (SSE4.1 floor). The <code>SIGILL</code> handler is confirmed present in the game's signal mask.</td></tr><tr><td>"open source reimplementation is possible"</td><td>The hard part is the bionic libc/NDK shim + <code>VK_KHR_android_surface</code> + native Android framework, all of which are obfuscated, non-dumpable, and closed.</td></tr></tbody></table></div>
+<hr>
+<h3 id="17-summary-diagram">17. Summary diagram</h3>
+<pre><code>flatpak run org.vinegarhq.Sober
+        │
+        ├─ bwrap  ── seccomp, NoNewPrivs, /app, /usr, /dev/dri, wayland, pulse, network
+        │
+        └─ /app/bin/sober  (supervisor, Rust, waits)
+                 │ fork/exec /proc/self/exe
+                 ▼
+        ┌─────────────────────────── Main (the game) ───────────────────────────┐
+        │                                                                      │
+        │  memfd:sober  ── Rust runtime: window (SDL3+volk+Vulkan),            │
+        │                  Vulkan instance exposing fake VK_KHR_android_surface │
+        │                  Pulse, libusb, GameMode, cookies, app_interface bus  │
+        │                                                                      │
+        │  libloader.so ── goblin ELF loader: memfd(libroblox.so) → mmap →     │
+        │                  relocate → TLS → run __ls_rbx_dyninit1 ctors        │
+        │  libbadcpu.so ── SIGILL handler (CPU feature-gap patcher)            │
+        │                                                                      │
+        │  bionic/NDK shim (in-process, not a file):                           │
+        │    libc/libm/libdl/liblog  __sF __errno __*_chk mallinfo gettid      │
+        │    libandroid             ANativeWindow/AAsset/ALooper/AImageReader  │
+        │    EGL + GLESv2           eglCreateWindowSurface → Wayland dmabuf    │
+        │    OpenSLES/OpenMAXAL/mediandk   audio + video                       │
+        │    Java framework         JNI: JNIMain, JNIAppBridge, rbx.jni        │
+        │                                                                      │
+        │  ┌──────────────── libroblox.so (116 MB, Android 26, x86-64) ─────┐  │
+        │  │ Roblox engine: RBX Worker*, IoEvLoop, HttpClient, mimalloc,    │  │
+        │  │ Luau, DataModelPatch/OTA, RakNet, UniversalApp.rbxm UI         │  │
+        │  └───────────────────────────────────────────────────────────────┘  │
+        └──────────────────────────────────────────────────────────────────────┘
+
+  sober_services (GTK4 + WebKitGTK) ── login page → data/sober/cookies
+  sober → sober.vinegarhq.org ──────── APK download + remote app manifest/flags</code></pre>
+<p><strong>Bottom line:</strong> Sober is an <strong>Android-native compatibility runtime</strong>, not an emulator. The client you play is Roblox's real x86-64 Android binary, running natively; what VinegarHQ built is everything Android would have given it — libc, NDK, graphics, audio, Java framework — plus a private ELF loader, a feature-gap signal patcher, and a Vulkan surface bridge.</p>
+</section>
+
+<section class="chapter" id="doc-luau-engine">
+  <p class="chapter-meta">02 &middot; Local_lua_engine.md</p>
+<h2 id="the-luau-engine-inside-sober-layout-offsets-and-what-actually-blocks-an-executor">The Luau engine inside Sober — layout, offsets, and what actually blocks an executor</h2>
+<p>Target: <strong><code>libroblox.so</code></strong> (Roblox Android x86-64 client) as loaded by Sober 1.8.0. Build examined: <strong><code>2.745.1142</code></strong>, <code>RobloxGitHash 7180aa07a00420bbc6413c594cc8e1800dac0456</code>, <code>libroblox.so</code> = 116,461,944 B, NDK r28c, <code>for Android 26</code>, stripped, 41 section headers.</p>
+<p>Tags: <strong>[BUILD]</strong> verified against this exact binary · <strong>[LIVE]</strong> verified against a running instance · <strong>[BLOCK]</strong> verified wall, with the exact evidence · <strong>[INF]</strong> inference.</p>
+<hr>
+<h3 id="0-verdict-first">0. Verdict first</h3>
+<p><strong>The foothold is real and the hooks are live.</strong> <code>/etc/ld.so.preload</code> inside the sandbox (§5.6) loads a shim into the game process itself; detours into <code>libroblox.so</code> are installed and firing, and live <code>lua_State*</code> values are captured. No root, no ptrace, no APK patching.</p>
+<p><strong>Still missing for a full executor:</strong> <code>luau_load</code> + <code>lua_pcall</code> addresses, the client's <code>LBC_VERSION</code>, and the IPC plumbing for an external sender. All three are ordinary in-process RE now — the hard part (getting code into the VM's address space) is done.</p>
+<div class="table-wrap"><table><thead><tr><th>path</th><th>status</th></tr></thead><tbody><tr><td>Static offsets for hooking Luau</td><td><strong>done</strong>, §2</td></tr><tr><td>Executor code (detour + load + call)</td><td><strong>written</strong>, §7</td></tr><tr><td><code>ptrace</code> / <code>/proc/pid/mem</code> into the game</td><td><strong>BLOCK</strong> — process is non-dumpable</td></tr><tr><td><code>LD_PRELOAD</code> into the game</td><td><strong>BLOCK</strong> — stripped before constructors run</td></tr><tr><td>Patching <code>libroblox.so</code> inside the APK</td><td><strong>BLOCK</strong> — Sober hash-verifies and re-downloads</td></tr><tr><td>Nested namespace / bind-mount tricks</td><td><strong>BLOCK</strong> — sandbox seccomp + no unprivileged userns</td></tr><tr><td><strong><code>/etc/ld.so.preload</code> inside the sandbox</strong></td><td><strong>WORKS — foothold achieved, hooks live</strong> (§5.6)</td></tr><tr><td><code>asset_overlay</code> (documented, supported)</td><td>open, assets only — Lua-level</td></tr></tbody></table></div>
+<p><strong>Live status:</strong> code runs inside the game process, the detour on <code>0x22fddc9</code> fires on the hot path, and two distinct live <code>lua_State*</code> values have been captured (<code>0x7f2213ac71b0</code>, <code>0x7f2214572e50</code>). What remains is <code>luau_load</code>/<code>lua_pcall</code> + bytecode version, i.e. normal in-process RE.</p>
+<hr>
+<h3 id="1-where-the-engine-lives">1. Where the engine lives</h3>
+<p><strong>[LIVE]</strong> the guest image is an anonymous memfd, <strong>with an empty name</strong>:</p>
+<pre><code>7fc18a61e000-7fc190f67000 r-xp 00000000 00:01 58253   /memfd:           105.3 MB  &lt;- .text/.rodata
+7fc190f6a000-7fc191462000 r--p 06948000 00:01 58253   /memfd:            68.6 MB
+7fc191465000-7fc191537000 rw-p 06e3f000 00:01 58253   /memfd:             7.0 MB</code></pre>
+<p>That matters: <code>.text</code> is at file offset <code>0x1ab0b80</code> and the first mapping starts at offset 0, so <strong><code>p_vaddr == p_offset</code></strong> and <code>address = guest_base + rva</code>. No double-counting.</p>
+<p><strong>Finding the base from inside a process:</strong></p>
+<pre><code class="language-c">static uintptr_t find_guest_base(void) {
+    FILE* f = fopen("/proc/self/maps", "r");
+    char line[512]; uintptr_t found = 0;
+    while (fgets(line, sizeof line, f)) {
+        unsigned long lo, hi;
+        if (sscanf(line, "%lx-%lx", &amp;lo, &amp;hi) != 2) continue;
+        size_t sz = hi - lo;
+        if (sz &lt; 100u&lt;&lt;20 || sz &gt; 130u&lt;&lt;20) continue;      // 105.3 MB here
+        if (memcmp((void*)lo, "\x7f" "ELF", 4) == 0) { found = lo; break; }
+    }
+    fclose(f);
+    return found;
+}</code></pre>
+<p>Match on <strong>size + ELF magic</strong>, never on the memfd name (it is empty). <code>dl_iterate_phdr</code> will not list it — the guest is mapped by Sober's own loader, not registered with glibc.</p>
+<hr>
+<h3 id="2-verified-offsets-the-offset-table-for-the-lua-engine">2. Verified offsets — the offset table for the Lua engine</h3>
+<p>Anchored by string → RIP-relative <code>lea</code> → surrounding function, then read by hand. RVAs are <code>libroblox.so</code>-relative.</p>
+<div class="table-wrap"><table><thead><tr><th>symbol</th><th>RVA</th><th>evidence</th></tr></thead><tbody><tr><td><code>luaG_runerror(L, fmt, ...)</code></td><td><strong><code>0x2410b3f</code></strong></td><td>variadic prologue (<code>test al,al</code> → xmm spill → <code>sub rsp,0x2d0</code>), then <code>vsnprintf</code> → <code>luaG_errormsg</code> → <code>luaG_addinfo</code> → <code>luaD_throw(L,2)</code>. Every Luau runtime error funnels here.</td></tr><tr><td><code>luaG_errormsg(L)</code></td><td><code>0x229a83d</code></td><td>called from <code>luaG_runerror</code> after <code>vsnprintf</code></td></tr><tr><td><code>luaG_addinfo(L, msg, src, line)</code></td><td><code>0x31fb098</code></td><td>called with <code>(rdi=L, rsi=formatted)</code>; body reads <code>[L+0x30]</code> then <code>[ci+8]</code></td></tr><tr><td><code>luaD_throw(L, status)</code></td><td><strong><code>0x2410ca5</code></strong></td><td>last call of <code>luaG_runerror</code>, <code>esi=2</code> (<code>LUA_ERRRUN</code>)</td></tr><tr><td><code>luaG_ordererror</code></td><td><code>0x31faf80</code></td><td><code>lea rsi,"attempt to compare %s %s %s"</code> @ <code>0x31fafde</code></td></tr><tr><td><code>luaG_callerror</code></td><td><code>0x31fb000</code></td><td><code>lea rsi,"attempt to call missing method '%s' of %s"</code></td></tr><tr><td><code>luaG_typeerror</code> body</td><td><code>0x31fb059</code></td><td>same family, tag check <code>cmp DWORD PTR [rdx+0xc], 6</code></td></tr><tr><td><code>luaD_growstack</code> frame</td><td><code>0x22fcfdf</code></td><td>precedes <code>lea</code> at <code>0x22fd06d</code> → <code>"stack overflow (%s)"</code></td></tr><tr><td><code>luaT_objtypename(L,o) -&gt; TString*</code></td><td><code>0x22f53ee</code></td><td>called from every <code>luaG_*error</code>; result used at <code>+0x18</code></td></tr><tr><td><code>luaS_newlstr(L,char*,size_t)</code></td><td><code>0x22fddba</code></td><td><strong>misidentified</strong> — this is a 15-byte helper returning <code>TString-&gt;data</code>; see §5.7</td></tr><tr><td><strong><code>luau_execute(L)</code></strong></td><td><strong><code>0x320596a</code></strong></td><td>27,156 B; opcode fetch + dispatch table <code>0x6a309e0</code>; no static xref (runtime pointer dispatch)</td></tr><tr><td><code>luau_load</code>, <code>luaD_call</code>, <code>lua_pcall</code></td><td><strong>unpinned</strong></td><td>§5 explains why the live route failed; no usable static anchor</td></tr></tbody></table></div>
+<p>Struct facts <strong>[BUILD]</strong> (re-verify per update, §5 makes this cheap):</p>
+<div class="table-wrap"><table><thead><tr><th>fact</th><th>value</th><th>source</th></tr></thead><tbody><tr><td><code>TString.data</code></td><td><code>+0x18</code></td><td><code>add rax,0x18</code> in the wrapper at <code>0x22fddba</code>; matches <code>{next(8), tt, marked, pad, hash(4), len(4), data}</code></td></tr><tr><td><code>lua_State.ci</code></td><td><code>+0x30</code></td><td><code>mov r15,[rdi+0x30]</code> in <code>luaG_addinfo</code></td></tr><tr><td><strong><code>lua_State.top</code></strong></td><td><strong><code>+0x48</code></strong></td><td><code>mov rax,[rbx+0x48]</code> in the helper at <code>0x22fddce</code></td></tr><tr><td><strong><code>lua_State.base</code></strong></td><td><strong><code>+0x50</code></strong></td><td><code>sub rax,[rbx+0x50]</code> in the same helper, <code>shr rax,4</code> → TValue stride 16</td></tr><tr><td><code>TValue</code> size</td><td>16 bytes</td><td>same <code>shr … ,4</code></td></tr><tr><td><code>TValue</code> tag</td><td><code>+0x0c</code> at the <code>luaG_*</code> sites (<code>cmp [rdx+0xc], 6</code> = table)</td><td>upstream Luau uses <code>+0x08</code>; confirm in-process</td></tr></tbody></table></div>
+<p>Why it is Luau and not stock Lua <strong>[BUILD]</strong>: <code>attempt to modify a readonly table</code> (<code>0x3535df</code>), <code>cannot index %s with a %s</code> (<code>0x3e21a5</code>), <code>attempt to compare %s %s %s</code> (<code>0x439dab</code>), <code>cannot resume dead coroutine</code> (<code>0x2fc48b</code>), <code>stack overflow (%s)</code> (<code>0x217a07</code>), <code>bytecode corrupted</code> (<code>0x28b231</code>). Stock Lua's phrasing differs. Also present: <code>protodesc_cold</code> section @ <code>0xfc3c20</code> (cold <code>Proto</code> descriptors), <code>malloc_hook</code> @ <code>0x6945912</code> (0x53b bytes, <strong>executable</strong>), <code>ls_rbx_fflags</code>, <code>ls_rbx_dyninit3..8</code>, and <code>__start/__stop_ls_rbx_dyninit1</code> in <code>.dynsym</code> as <strong>undefined</strong> — the host loader must synthesise them, which is exactly what Sober's <code>libloader.so</code> does.</p>
+<hr>
+<h3 id="3-execution-model-you-are-hooking">3. Execution model you are hooking</h3>
+<p>One VM per DataModel, many coroutine threads inside it:</p>
+<pre><code>Script / ModuleScript / LocalScript
+  → luau_load(L, chunkname, bytecode, size, env)   → Proto*    ("bytecode corrupted" lives here)
+  → luaF_newLclosure(L, nupvals)                   → Closure*
+  → luaD_call(L, func, nresults) → luaD_precall → luau_execute(L)
+        LOP_GETTABLEKS/SETTABLEKS → luaV_gettable/settable
+        LOP_CALL                  → luaD_precall (recursive)
+        LOP_RETURN                → luaD_poscall
+        error                     → luaG_runerror → luaG_errormsg → luaG_addinfo
+                                                             → luaD_throw(L, LUA_ERRRUN)
+                                                             → longjmp L-&gt;errorJmp</code></pre>
+<p>Consequences:</p>
+<ol><li><code>luaG_runerror</code> is the perfect probe — <code>rdi = lua_State*</code>, and it fires constantly in a live session.</li><li><code>luaD_throw</code> is the abort point; you can swallow an error from the <code>luaG_runerror</code> hook by rewriting <code>rsi</code>.</li><li>Nothing is exported. Every call is a direct <code>call rel32</code> inside <code>.text</code>; you resolve by shape.</li></ol>
+<p><strong>[LIVE] proof the VM runs in a stock client</strong> (scratch instance, no auth): <code>CorePackages.LuauForgeChunks.bundled:1169557 function makeRequest</code> with file:line traceback — that is Luau's own error formatter producing a stack trace.</p>
+<hr>
+<h3 id="4-harness-how-to-run-a-second-instance-without-touching-your-profile">4. Harness — how to run a second instance without touching your profile</h3>
+<p>This cost me most of the session; it is reusable. <code>flatpak run</code> alone is not enough.</p>
+<pre><code class="language-bash">S=~/.var/app/org.vinegarhq.Sober/scratch
+mkdir -p $S/{data/sober,config,cache}
+ln -sfn ~/.var/app/org.vinegarhq.Sober/data/sober/packages $S/data/sober/packages
+
+# seed onboarding as seen, otherwise Sober spawns its GtkApplication conduit
+python3 - &lt;&lt;'EOF'
+import json,os
+p=os.path.expanduser("~/.var/app/org.vinegarhq.Sober/data/sober/state")
+st=json.load(open(p)); st.setdefault("v2",{})["has_seen_onboarding"]=True
+json.dump(st,open(os.path.expanduser("~/.var/app/org.vinegarhq.Sober/scratch/data/sober/state"),"w"),indent=4)
+EOF
+
+flatpak run --no-documents-portal --command=sh org.vinegarhq.Sober -c '
+  export XDG_DATA_HOME='$S'/data XDG_CONFIG_HOME='$S'/config XDG_CACHE_HOME='$S'/cache
+  exec dbus-run-session -- sober'</code></pre>
+<p>Four distinct failures, each with its own cause — this taxonomy saves hours:</p>
+<div class="table-wrap"><table><thead><tr><th>message</th><th>cause</th><th>fix</th></tr></thead><tbody><tr><td><code>An instance of Sober is already running</code></td><td>another Flatpak instance of the app-id exists — <strong>including your own leftovers</strong> in <code>/run/user/1000/.flatpak/</code></td><td>one instance at a time; remove stale instance dirs</td></tr><tr><td><code>There</code>'<code>s a frozen instance of this app running…</code></td><td>conduit (<code>sober_services</code>, a <strong>GtkApplication</strong> with the flatpak app-id) exited: on the shared bus it becomes a remote client of the existing instance and dies</td><td>private session bus: <code>dbus-run-session</code></td></tr><tr><td><code>bwrap: Can't find source path /run/user/1000/doc/by-app/…</code></td><td>document portal left half-initialised by an aborted run</td><td><code>--no-documents-portal</code></td></tr><tr><td><code>Gtk-WARNING: Failed to open display</code></td><td>you overrode <code>XDG_RUNTIME_DIR</code> and lost <code>wayland-1</code></td><td>keep <code>XDG_RUNTIME_DIR</code>, or symlink <code>wayland-1</code>/<code>pulse</code>/<code>p11-kit</code> into the fake one</td></tr></tbody></table></div>
+<p>Also: the sandbox is a <strong>private PID namespace</strong> (66 PIDs visible), so a second instance cannot see the first through <code>/proc</code> — the guard is the Flatpak instance registry, not process scanning.</p>
+<hr>
+<h3 id="5-the-walls-each-verified-each-with-the-receipt">5. The walls (each verified, each with the receipt)</h3>
+<h4 id="5-1-ptrace-memory-the-game-is-non-dumpable-block">5.1 <code>ptrace</code> / memory: the game is non-dumpable — <strong>BLOCK</strong></h4>
+<p><strong>[LIVE]</strong>, run as the <strong>direct ancestor</strong> of the game (own child process, not reparented):</p>
+<pre><code>game pid 412247  /proc/pid/mem      : DENIED(13)
+game pid 412247  /proc/pid/maps     : OK
+game pid 412247  /proc/pid/environ  : DENIED(13)
+game pid 412247  /proc/pid/fd       : DENIED(13)   (dir owned by root:root, dr-x------)
+game PTRACE_ATTACH : rc=-1 errno=1 (Operation not permitted)
+
+supervisor pid 412242 PTRACE_ATTACH : rc=0 (ok)     &lt;- same tree, different dumpability</code></pre>
+<p><code>/proc/&lt;pid&gt;/fd</code> becoming <code>root:root</code> is the kernel's signature for <code>dumpable=0</code>. Yama is not the blocker — ancestry was satisfied; <strong>dumpability</strong> is. With dumpable=0 only a process holding <code>CAP_SYS_PTRACE</code> in the initial user namespace may attach, which a Flatpak sandbox does not have.</p>
+<p>The irony: <code>libroblox.so</code> contains code that does <code>prctl(PR_SET_DUMPABLE, 1)</code> <strong>[BUILD]</strong> (<code>0x29764dd</code>: <code>mov edi,4; mov esi,1; call prctl@plt</code>, part of a crashpad-style block that first probes with <code>PR_GET_DUMPABLE</code>). Something in the spawn path still leaves the game at 0 — <code>libloader.so</code> imports <code>setuid/setgid/setgroups</code>, and <code>commit_creds</code> resets dumpable on a credential change.</p>
+<h4 id="5-2-ldpreload-stripped-on-the-self-re-exec-block">5.2 <code>LD_PRELOAD</code>: stripped on the self re-exec — <strong>BLOCK</strong></h4>
+<p>Sober re-executes itself via <code>execve("/proc/self/exe", …)</code> (live <code>cmdline</code> is literally <code>/proc/self/exe --</code>). A preload shim with a constructor marker loaded in <strong>4</strong> processes of the sandbox but produced <strong>zero</strong> file-open records from <code>sober</code> itself, including the log file it demonstrably writes. Conclusion <strong>[LIVE]</strong>: the re-exec passes a sanitised environment.</p>
+<h4 id="5-3-apk-patching-hash-verified-block">5.3 APK patching: hash-verified — <strong>BLOCK</strong></h4>
+<p>The guest is streamed out of <code>split_config.x86_64.apk</code> into the memfd, so patching that APK is the natural injection point. Tested twice with a <em>single padding byte</em> (<code>int3 → ret</code>, unreachable):</p>
+<ul><li>fresh packages dir → Sober logged <code>downloading Roblox from update service…</code> and replaced <strong>both</strong> APKs (that run was inconclusive: a new dir forces install anyway).</li><li>already-installed package dir, patched file = 53,716,256 B → after boot the file was back to <strong>53,732,314 B</strong>, official bytes, with <code>downloading Roblox from update service</code> in the log.</li></ul>
+<p>So the check is content-based and the update service is authoritative. You cannot ship a modified <code>libroblox.so</code> through this path.</p>
+<h4 id="5-4-namespaces-block">5.4 Namespaces — <strong>BLOCK</strong></h4>
+<pre><code>bwrap --dev-bind / / --tmpfs /run/user/1000/.flatpak …  → "No permissions to create a new namespace"
+unshare -i …                                          → "unshare failed: Operation not permitted"</code></pre>
+<p>Flatpak's seccomp filter plus <code>kernel.unprivileged_userns_clone</code> semantics. No shadowing the instance registry, no IPC isolation.</p>
+<h4 id="5-5-no-root-no-capsysptrace">5.5 No root, no <code>CAP_SYS_PTRACE</code></h4>
+<p><code>sudo -n</code> unavailable; the sandbox has all capability sets empty.</p>
+<h4 id="5-6-the-door-that-was-open-all-along-etc-ld-so-preload-works">5.6 The door that was open all along: <code>/etc/ld.so.preload</code> — <strong>WORKS</strong></h4>
+<p>Verified chain of reasoning, in order:</p>
+<ol><li><code>LD_PRELOAD</code> is honoured by the <em>first</em> <code>sober</code> image — <code>ldd /app/bin/sober</code> maps the shim, and a bogus path produces <code>ERROR: ld.so: object ... cannot be preloaded</code>.</li><li>A <strong>valid</strong> shim's constructor still never runs, and <code>LD_DEBUG=libs</code> never shows it being searched. The two <code>libcurl</code> warnings (<code>/app/bin/sober:</code> then <code>/proc/self/exe:</code>) prove the process re-execs <strong>during <code>ld.so</code> init, before any preload constructor</strong> — <code>libloader.so</code>'s initialiser wins that race.</li><li>The re-exec passes a sanitised <code>envp</code>: <code>LD_DEBUG</code> survives, <code>LD_PRELOAD</code> does not. <code>dbus-run-session</code> also strips it independently (<code>OUTER=</code> empty).</li><li>Therefore no environment-based mechanism can survive — the hook must apply at <strong>every</strong> exec.</li></ol>
+<p><strong><code>/etc/ld.so.preload</code> is writable inside the Flatpak sandbox</strong> (<code>touch /etc/_probe</code> succeeds) and applies to every dynamically linked exec, so the constructor finally runs in the post-exec image: <code>PRELOAD_HIT</code> appeared for <code>sober</code> while <code>/bin/true</code> stayed healthy.</p>
+<p>Working launcher — the whole executor bootstrap is these five lines:</p>
+<pre><code class="language-bash">flatpak run --no-documents-portal --command=sh org.vinegarhq.Sober -c '
+  export XDG_DATA_HOME=…/scratch/data XDG_CONFIG_HOME=…/scratch/config XDG_CACHE_HOME=…/scratch/cache
+  echo /absolute/path/hook.so &gt; /etc/ld.so.preload      # inside the sandbox only
+  exec sober'</code></pre>
+<p>Result <strong>[LIVE]</strong>: <code>hook.so</code> is mapped in <strong>all three</strong> processes —</p>
+<pre><code>sober  (supervisor)  hook=5 segments
+Main   (the game)    hook=5 segments
+sober  (conduit)     hook=5 segments</code></pre>
+<p>That is the foothold. No ptrace, no root, no APK patching, no hash check to defeat — the shim loads in the process that owns the Lua VM.</p>
+<p><strong>Gotcha:</strong> the constructor runs <em>before</em> <code>libroblox.so</code> is mapped, so <code>find_guest()</code> returns 0 at load time. Spawn a watcher thread that polls <code>/proc/self/maps</code> until the 105 MB memfd appears, then install detours:</p>
+<pre><code class="language-c">static void* watcher(void*) {
+    for (int i = 0; i &lt; 2000; i++) {
+        uintptr_t base = find_guest();
+        if (base) { install(base + 0x2410b3f, hook_runerror, 14); return NULL; }
+        usleep(20000);
+    }
+    return NULL;
+}
+__attribute__((constructor)) static void init(void) {
+    pthread_t t; pthread_create(&amp;t, NULL, watcher, NULL);
+}</code></pre>
+<p><strong>[LIVE] verified hooks:</strong> detour on <code>0x22fddc9</code> (the <code>(lua_State*, int)</code> stack helper) fires on the hot path and yields sane pointers — <code>L=0x7f2213ac71b0</code>, <code>L=0x7f2214572e50</code> — with the client healthy at 630 MB RSS. Detour range measured: <strong>steal 17 bytes</strong> at <code>0x22fddc9</code> (16 lands mid-<code>lea</code>).</p>
+<p><strong>Detour rules learned the hard way:</strong></p>
+<ul><li>the overwritten region must end on an instruction boundary (17, not 16) or the trampoline replays a truncated instruction and the client dies;</li><li>variadic targets (<code>luaG_runerror</code>) need a naked shim that saves GPRs + <code>xmm0-7</code> + <code>al</code> and tail-jumps into the trampoline, because a normal C hook clobbers the float varargs;</li><li><code>rsp % 16</code> must be 0 at the <code>call</code> inside the shim or the callee's <code>movaps</code> faults;</li><li>globals referenced from inline asm need <code>visibility("hidden")</code> or the linker rejects <code>R_X86_64_PC32</code> in a shared object;</li><li>install detours from a <strong>watcher thread</strong>, polling for the guest memfd — constructors run before <code>libroblox.so</code> is mapped.</li></ul>
+<h4 id="5-7-post-foothold-findings-what-changed-after-we-got-inside">5.7 Post-foothold findings (what changed after we got inside)</h4>
+<p><strong>[LIVE] No integrity trip.</strong> Two inline detours were written into <code>libroblox.so</code>'s <code>.text</code> and the client ran normally for the whole session (630 MB RSS, stable). Roblox's own code does not hash the regions we patched. The biggest open risk from §5.3 is answered: <strong>inline patching is viable.</strong></p>
+<p><strong>[BUILD] <code>libroblox.so</code> exports only JNI.</strong> 595 defined symbols, all <code>Java_*</code> entry points plus <code>JNI_OnLoad</code>, <code>CrashpadHandlerMain</code> and the <code>__start/__stop_ls_rbx_*</code> arrays. <strong>No Lua API is exported</strong> — every Lua function must be found by shape.</p>
+<p><strong>[BUILD] The complete Lua error map.</strong> All 53 call sites of <code>luaG_runerror</code> resolved to their format strings — <code>attempt to compare %s %s %s</code>, <code>cannot index %s with a %s</code>, <code>attempt to modify a readonly table</code>, <code>table overflow</code>, <code>invalid key to 'next'</code>, <code>cannot resume dead coroutine</code>, <code>attempt to yield across metamethod/C-call boundary</code>, … — and <strong>none of them is a bytecode/script-load message</strong>. The client's loader reports failure by return code, not by raising. That is why no string anchor for <code>luau_load</code> exists in this build.</p>
+<p><strong>[LIVE] Scripts run under coroutines.</strong> Frame-chain sampling from the hot hook shows <code>0x31fe737</code> (adjacent to <code>"cannot resume dead coroutine"</code>) and a generic <code>call rax</code> dispatcher at <code>0x228f083</code>: every script executes inside a <code>lua_resume</code> chain. The loader runs <em>before</em> that chain exists, so a VM-side hook can never see it on the stack.</p>
+<p><strong>[BUILD] <code>luau_execute</code> = <code>0x320596a</code></strong> (27,156 bytes) — verified by its body:</p>
+<pre><code>mov rax,[rdi+0x30]        ; L-&gt;ci
+mov r11,[r13+0x50]        ; L-&gt;base
+mov rdx,[rax+0x20]        ; ci-&gt;savedpc
+movzx edi, BYTE PTR [rdx] ; fetch opcode
+lea r12,[rip+…]           ; dispatch table @ 0x6a309e0
+lea rdi,[r12+rdi*8]       ; table[opcode], 8-byte entries</code></pre>
+<p>It has <strong>no static xref</strong> (no <code>call</code>/<code>jmp</code>/<code>lea</code>/relocation points at it) — Roblox dispatches through a runtime-built pointer table, which is also why the table-scan approaches failed. It is not stored in the guest's <code>.data</code>/<code>.bss</code> either (scanned live).</p>
+<p><strong>[BUILD] Interpreter callers</strong>, captured by hooking <code>0x320596a</code>'s entry (20-byte prologue) and reading the return address: <code>0x31febe5</code> (277 B), <code>0x320c4d7</code> (628 B), <code>0x320c74b</code> (573 B), <code>0x31fe331</code> (148 B). <code>0x320c4d7</code> pushes three <code>TValue</code>s (16 bytes each) onto <code>L-&gt;top</code> (<code>+0x48</code>) — a call-setup helper. These are the <code>luaD_precall</code>/<code>luaD_call</code> layer.</p>
+<p><strong>[BUILD] No Luau compiler in the client.</strong> No parser strings (<code>Expected 'end'</code>, <code>unexpected symbol</code>, <code>malformed number</code> all absent); <code>syntax error: %s</code> and <code>Expected identifier</code> belong to JSON/other parsers. The shipping client therefore <strong>cannot compile source</strong> — injected <code>.rbxm</code> scripts with plaintext <code>Source</code> will not run, and bytecode + <code>luau_load</code> is mandatory.</p>
+<p><strong>[LIVE] Deep link works — a game can be entered with no input.</strong> <code>sober "roblox://experiences/start?placeId=1818"</code> joins directly (<code>place_id: 1818</code>, <code>game_loaded</code>, client at 825 MB). This is the harness for observing real script loads.</p>
+<p><strong>[BUILD] The allocator route is closed.</strong> <code>libroblox.so</code> imports <strong>only <code>mmap</code>/<code>munmap</code></strong> — no libc <code>malloc</code>/<code>free</code> (mimalloc is static), and the executable <code>malloc_hook</code> section is actually a custom <strong><code>free</code></strong> (size word at <code>[rdi-0x10]</code>, refcount at <code>[rbx+0x120]</code>). There is no allocation tap.</p>
+<p><strong>[LIVE] Interpreter chains are too dense to isolate the runner by frequency alone.</strong> 390 chains in a live game; the outermost frames are the task scheduler (<code>0x298be39</code>) and the Lua call layer (<code>0x228f09c</code>, <code>0x22e9480</code>). 132 functions appear in only one or two chains — the per-script runners are in that set, but frequency does not name them.</p>
+<p><strong>Consequence — the last mile, precisely ordered:</strong></p>
+<ol><li><code>luau_load</code> cannot be found from execution stacks or strings. Two viable routes remain: (a) build upstream Luau with the same toolchain and match the function by structure (its deserializer shape: version-byte check, string-table loop, proto loop, constant switch); (b) locate <code>luaD_call</code>/<code>luaD_precall</code> first (they are on every chain) and walk <em>up</em> to the script runner, then read the loader it calls immediately before the call.</li><li><code>lua_pcall</code> sits next to <code>luaD_pcall</code>; once any C-API function is confirmed, its translation unit neighbours are the rest.</li><li><code>LBC_VERSION</code> is read out of the loader's first compare.</li><li>IPC: <code>SOCK_SEQPACKET</code> under <code>XDG_RUNTIME_DIR</code>, drained from inside the hook.</li></ol>
+<p>Alternative that avoids <code>luau_load</code> entirely: reuse an existing C closure — copy a real <code>Closure</code>, swap its function pointer, push it as a <code>TValue</code> (<code>top +0x48</code>, stride 16) and <code>luaD_call</code> it. Needs the <code>Closure</code>/<code>Table</code> layout, but needs no loader.</p>
+<hr>
+<h3 id="6-the-one-door-that-is-open-assetoverlay-supported-lua-level">6. The one door that is open — <code>asset_overlay</code> (supported, Lua-level)</h3>
+<p>VinegarHQ documents it: files under</p>
+<pre><code>~/.var/app/org.vinegarhq.Sober/data/sober/asset_overlay</code></pre>
+<p><strong>override</strong> the ones Roblox reads, mirroring <code>packages/*/com.roblox.client/base.apk/assets</code>, applied after a restart, reversible by clearing the directory.</p>
+<p>That is a legitimate, unimpeded, hash-check-immune injection point — but it is <strong>assets</strong>, not <code>lib/</code>, so it does not give you a native hook. It gives you <strong>Lua</strong>: replace a <code>.rbxm</code>/<code>.rbxl</code>/Lua asset the client loads at startup with one carrying your own <code>LuaSourceContainer</code>. You then run inside the client's own VM with a normal script identity, no ptrace, no patching.</p>
+<p>That is a <em>script</em> executor in the practical sense, and it is the only path the current build permits without root. The work is: identify a suitable asset (the <code>UniversalApp</code>/<code>InExperience</code> models are the obvious candidates), rebuild it with your payload script, drop it in the overlay, restart.</p>
+<p>Caveat: OTA-downloaded content (<code>assets/ota_rbxm_decompressed_cache/</code>, <code>UniversalApp_cache</code>) is fetched at runtime and may take precedence over the overlay — verify per asset.</p>
+<hr>
+<h3 id="7-executor-blueprint-ready-for-the-moment-a-door-opens">7. Executor blueprint (ready for the moment a door opens)</h3>
+<h4 id="7-1-detour-primitive">7.1 Detour primitive</h4>
+<pre><code class="language-cpp">struct Detour {
+    uint8_t* target; uint8_t saved[32]; uint8_t* tramp;
+
+    bool install(void* hook) {
+        auto pg = (uintptr_t)target &amp; ~0xfffULL;
+        if (mprotect((void*)pg, 0x2000, PROT_READ|PROT_WRITE|PROT_EXEC)) return false;
+        size_t stolen = 14;                       // whole instructions only
+        memcpy(saved, target, stolen);
+        tramp = (uint8_t*)mmap(nullptr, 64, PROT_READ|PROT_WRITE|PROT_EXEC,
+                               MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+        memcpy(tramp, saved, stolen);
+        tramp[stolen] = 0xFF; tramp[stolen+1] = 0x25;
+        *(uint64_t*)(tramp+stolen+6) = (uintptr_t)(target + stolen);
+        uint8_t patch[14] = {0xFF,0x25,0,0,0,0};
+        *(uint64_t*)(patch+6) = (uintptr_t)hook;
+        memcpy(target, patch, 14);
+        mprotect((void*)pg, 0x2000, PROT_READ|PROT_EXEC);
+        __builtin___clear_cache((char*)target, (char*)target+14);
+        return true;
+    }
+};</code></pre>
+<p>Hook at <strong>function entries only</strong>; <code>0x2410b3f</code>'s first 14 bytes are exactly a clean prologue.</p>
+<h4 id="7-2-capture-luastate">7.2 Capture <code>lua_State*</code></h4>
+<pre><code class="language-cpp">static void (*orig_runerror)(lua_State*, const char*, ...);
+static void hook_runerror(lua_State* L, const char* fmt, ...) {
+    char buf[512]; va_list ap; va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap); va_end(ap);
+    g_state.store(L);                 // rdi on entry
+    orig_runerror(L, "%s", buf);
+}
+// base + 0x2410b3f, or base + 0x22fddba (luaS_newlstr) for a hotter capture</code></pre>
+<h4 id="7-3-run-a-chunk">7.3 Run a chunk</h4>
+<pre><code class="language-cpp">int  status = luau_load(L, "=local", bc.data(), bc.size(), 0);  // pushes the closure
+if (!status) lua_pcall(L, 0, 0, 0);                             // boundary + call</code></pre>
+<ul><li>compile offline with upstream <code>luau-compile --binary</code>, expect <code>bytecode corrupted</code> on version mismatch — patch the header byte to the client's <code>LBC_VERSION</code>.</li><li><strong>only ever call on a Luau thread</strong>: from inside the hook (you are already there) or drain a queue from it. Never from your own thread.</li><li><code>lua_pcall</code> gives you <code>L-&gt;errorJmp</code> handling for free; a bare <code>luaD_call</code> on untrusted code can longjmp into Roblox's scheduler and kill the coroutine.</li></ul>
+<h4 id="7-4-offsets-file">7.4 Offsets file</h4>
+<pre><code class="language-json">{ "build": "2.745.1142", "hash": "7180aa07a00420bbc6413c594cc8e1800dac0456",
+  "offsets": { "luaG_runerror": "0x2410b3f", "luaD_throw": "0x2410ca5",
+               "luaG_addinfo": "0x31fb098", "luaT_objtypename": "0x22f53ee",
+               "luaS_newlstr": "0x22fddba", "luau_load": null, "lua_pcall": null },
+  "structs": { "TString.data": "0x18", "lua_State.ci": "0x30", "TValue.tt": "0x0c" } }</code></pre>
+<p>Gate on: guest base found → ELF magic ok → <code>base+0x2410b3f</code> begins <code>55 48 89 e5 41 56 53 48 81 ec d0 02 00 00</code> → only then patch.</p>
+<hr>
+<h3 id="8-to-actually-finish-it-one-of-these-must-be-true">8. To actually finish it, one of these must be true</h3>
+<ol><li><strong>Root or <code>CAP_SYS_PTRACE</code>.</strong> Dumpability is the only thing stopping a full ptrace session; with the capability, <code>PTRACE_ATTACH</code> succeeds on a non-dumpable process, and everything in §7 becomes live: hook <code>luaG_runerror</code>, capture <code>L</code>, resolve <code>luau_load</code>/<code>lua_pcall</code> by walking call targets, done.</li><li><strong>Patch <code>libloader.so</code>/<code>libbadcpu.so</code></strong> (root, <code>/app</code> is immutable) to skip the credential change that clears dumpable — or to inject before the guest maps.</li><li><strong><code>asset_overlay</code></strong> (§6) for the Lua-level route, no privileges needed.</li></ol>
+<p>Everything up to <code>luau_load</code> is already proven; the missing two offsets are a 20-minute job <em>once</em> attach works.</p>
+<hr>
+<h3 id="9-luauload-found-and-the-whole-dispatch-model-explained">9. <code>luau_load</code> — FOUND (and the whole dispatch model explained)</h3>
+<p><strong>[BUILD] <code>luau_load = 0x22e4b72</code></strong> (316 bytes), signature <code>int luau_load(lua_State* L, const char* chunkname, const char* data, size_t size, int env)</code> — verified from its prologue, which saves the arguments in order:</p>
+<pre><code>mov r13, rdx          ; data
+mov r15, rsi          ; chunkname
+mov rbx, rdi          ; L
+mov r14d, r8d         ; env
+mov r12, rcx          ; size</code></pre>
+<p>It builds a <code>ctx</code> on the stack and invokes the real deserializer through a <strong>function pointer</strong> (which is why no <code>call</code>/<code>jmp</code>/<code>lea</code>/reloc ever pointed at it).</p>
+<p><strong>[BUILD] The deserializer core = <code>0x320da04</code></strong> (6,928 bytes), signature <code>(lua_State*, LoadCtx*)</code>, and it is the <strong>only</strong> function in the binary that references the string <code>"%s: bytecode corrupted"</code> — which actually starts at <strong><code>0x28b22d</code></strong>, not <code>0x28b231</code>. That five-byte offset error is why every string-xref scan in §5.7 came back empty.</p>
+<p>Live <code>ctx</code> layout, captured in-game:</p>
+<div class="table-wrap"><table><thead><tr><th>offset</th><th>meaning</th></tr></thead><tbody><tr><td><code>+0x30</code></td><td>chunkname (<code>"=Connection"</code>, <code>"=LoadingScript"</code>, <code>"=CoreGui.RobloxGui.CoreScripts/CoreScriptErrorReporter"</code>)</td></tr><tr><td><code>+0x38</code></td><td>bytecode pointer</td></tr><tr><td><code>+0x40</code></td><td>bytecode size (e.g. <code>0xc258</code> = 49,752)</td></tr><tr><td><code>+0x58</code></td><td>size + 8</td></tr><tr><td><code>+0x78</code></td><td><code>lua_State*</code></td></tr></tbody></table></div>
+<p><strong>[BUILD] The engine's script dispatcher = <code>0x43039d0</code></strong> (1,960 bytes). It calls the loader at <code>0x4303cda</code> and tests the status at <code>0x4303cdf</code>.</p>
+<p><strong>[LIVE] Real loads observed</strong> (deep link into <code>placeId=1818</code>): <code>=Connection</code> (49,752 B), <code>=LoadingScript</code> (1,335 B), <code>=Script Context.StarterScript</code> (28,292 B), <code>=CoreGui.RobloxGui.CoreScripts/CoreScriptErrorReporter</code> (6,474 B).</p>
+<p><strong>[BUILD] Why nothing could be found statically — the dispatch model.</strong> Roblox routes Lua API calls through a <code>call rax</code> invoker at <code>0x228f083</code> (<code>f(rdi, rdx)</code> where <code>f</code> is in <code>rsi</code>), fed from a global pointer table. That means:</p>
+<ul><li>no <code>call rel32</code> exists to <code>luau_execute</code>, <code>luau_load</code> or <code>luaD_call</code>;</li><li><code>.eh_frame</code> covers only part of the image;</li><li>every allocator tap is closed (<code>mmap</code>/<code>munmap</code> only, mimalloc static, <code>malloc_hook</code> is a <code>free</code>).</li></ul>
+<p><strong>Known-good callable addresses for the executor:</strong></p>
+<div class="table-wrap"><table><thead><tr><th>what</th><th>rva</th><th>notes</th></tr></thead><tbody><tr><td><code>luau_load</code></td><td><code>0x22e4b72</code></td><td><code>(L, name, data, size, env) -&gt; int</code>; pushes the closure on 0</td></tr><tr><td>deserializer</td><td><code>0x320da04</code></td><td><code>(L, ctx)</code>; ctx layout above</td></tr><tr><td><code>luau_execute</code></td><td><code>0x320596a</code></td><td>27,156 B; second copy at <code>0x31fef8a</code></td></tr><tr><td><code>luaD_precall</code></td><td><code>0x2322508</code></td><td>called from the interpreter's LOP_CALL</td></tr><tr><td>engine call path</td><td><code>0x43ded33</code></td><td>invokes pre-call; no static callers (pointer-dispatched)</td></tr><tr><td><code>luau_load</code> caller</td><td><code>0x43039d0</code></td><td>the engine dispatcher</td></tr></tbody></table></div>
+<p><strong>Validating the call:</strong> the detour trampoline doubles as a callable entry (it replays the stolen prologue then jumps into the body, so the body's <code>ret</code> returns to the caller). Capture a real script's <code>(name, data, size)</code> on one load, then re-invoke <code>luau_load</code> with that copy on a live Lua thread and require <code>status == 0</code>. That is a zero-guess validation of the entire call path.</p>
+<hr>
+<h3 id="10-executor-status-what-works-what-breaks-and-where">10. Executor status — what works, what breaks, and where</h3>
+<p><strong>[LIVE] <code>luau_load</code> is callable and accepts our bytecode.</strong> Compiled upstream (<code>luau-lang/luau</code>, clang Release), chunk header matches the client exactly (<code>0e 03</code> — LBC version 14, types version 3):</p>
+<pre><code>captured name==Connection size=49752 env=0      &lt;- real script
+CALLING luau_load(L=..., name==Connection, size=49752)
+RESULT status=0                                  &lt;- replay of real bytecode
+LOAD status=0                                    &lt;- OUR 42-byte "return 1" chunk
+top 0x…100 -&gt; 0x…110                             &lt;- exactly one TValue pushed</code></pre>
+<p><strong>[BUILD] Roblox's type enum differs from upstream Luau</strong> — <code>integer</code> was inserted at 3, so:</p>
+<div class="table-wrap"><table><thead><tr><th>tag</th><th>0</th><th>1</th><th>2</th><th>3</th><th>4</th><th>5</th><th>6</th><th>7</th><th>8</th><th>9</th><th>10</th><th>11</th></tr></thead><tbody><tr><td>type</td><td>nil</td><td>boolean</td><td>userdata</td><td>number</td><td><strong>integer</strong></td><td>vector</td><td>string</td><td>table</td><td><strong>function</strong></td><td>userdata</td><td>thread</td><td>buffer</td></tr></tbody></table></div>
+<p>Resolved from the <code>luaT_typenames</code> pointer table at <code>0x6a311d8</code>. <strong><code>TValue</code> tag = <code>+0x0c</code></strong> (raw dump: <code>value(8) = closure ptr, +8 = 0, +0xc = 8</code>).</p>
+<p><strong>[LIVE] In-game injection reaches the VM but dies in the call.</strong> Trigger is fired on a live VM thread 30 s after launch (i.e. inside a running experience, per the requirement to inject during gameplay, not at startup):</p>
+<pre><code>INGAME trigger L=0x7ff62f7b7510 top=0x7ff62f5349d8
+load status=0
+calling precall func=0x7ff62f5349d8
+CRASH sig=11 code=0 addr=0x3e800000005 rip=0x0
+  rax=… rbx=L r13=L rsi=0 r14=0x30</code></pre>
+<p>A <strong>null call with a packed-looking pointer</strong> — the invocation contract, not the chunk (identical failure with three different chunks, and with the engine driving it via load-hijack).</p>
+<p><strong>[LIVE] Hijacking the engine's own load works</strong>, which proves the load path end-to-end: <code>HIJACK load#3 was name==Script Context.StarterScript size=28804</code> → <code>status=0</code> → the engine takes over the closure. It still crashes at execution, confirming the fault is in how the freshly built closure is invoked rather than in <code>luau_load</code>.</p>
+<p><strong>Remaining hypothesis for the crash</strong> (next thing to test): the closure produced with <code>env = 0</code> has a null environment upvalue, and Roblox's fork loads the environment into the frame during entry (<code>L-&gt;env = cl-&gt;l.env</code>) rather than lazily. Real scripts are loaded by the engine with a resolved env table, so they never hit it. Test: pass a valid env (stack index of a table) instead of 0, or call <code>luaD_precall</code> on a <em>real</em> captured closure to confirm the path works when the closure is engine-made.</p>
+<h4 id="10-1-pass-2-the-call-primitive-is-the-problem-not-the-closure">10.1 Pass 2 — the call primitive is the problem, not the closure</h4>
+<p>Tested <code>0x2322508</code> against a <strong>real engine-made closure</strong> (captured <code>=LoadingScript</code>, 1,335 B, replayed through the real <code>luau_load</code>, <code>status=0</code>). It crashes identically:</p>
+<pre><code>CAPTURED =LoadingScript (1335 bytes)
+INGAME: replaying real script =LoadingScript
+replay load status=0
+calling 0x2322508 on REAL closure func=0x7ee84951d0
+CRASH</code></pre>
+<p>So the closure is <strong>not</strong> the issue and <code>env</code> is <strong>not</strong> the issue. <code>0x2322508</code> is <code>luaD_precall</code>, the <strong>inner</strong> step, and the upstream source (<code>VM/src/ldo.cpp</code>) says it must be reached through <code>luaD_call</code> → <code>luaD_callint</code>, which does <code>savestack</code>/<code>saveci</code>, calls <code>performcall</code>, then <code>L-&gt;top = func + nresults</code>. Calling <code>luaD_precall</code> directly — from inside the interpreter or right after a load — hands it the wrong <code>L-&gt;ci</code>/frame state and it faults at <code>addr=0x3e800000005, rip=0</code>.</p>
+<p><strong>Correct next step:</strong> do not call <code>luaD_precall</code>. Either:</p>
+<ol><li>find <code>luaD_call</code> (the wrapper that does the stack bookkeeping) — in this build the only engine-side caller of precall is <code>0x43ded33</code>, which shifts TValues, sets <code>L-&gt;top</code>, calls precall and post-processes results (i.e. it <em>is</em> the call wrapper, just with a method-call argument convention); or</li><li>find <code>lua_pcall</code> and use the public contract <code>lua_pcall(L, nargs, nresults, errfunc)</code> with the closure at <code>top - (nargs+1)</code>; or</li><li>run the chunk as a <strong>coroutine</strong>: <code>lua_resume</code> is the engine's own invocation path (<code>0x22e9432</code>, called from the scheduler tick at <code>0x42e1dce</code>).</li></ol>
+<p><strong>Harness note:</strong> stacking the <code>luau_load</code> detour and the interpreter detour in one build destabilises startup (crash in the client's own image before the in-game trigger). Test one hook at a time.</p>
+<h4 id="10-2-0x43ded33-is-not-a-general-call-wrapper">10.2 <code>0x43ded33</code> is not a general call wrapper</h4>
+<p>Called with <code>(L, idx, flag)</code> it computes <code>func = base + idx*16 + 0x30</code>, then <strong>copies three <code>TValue</code>s from <code>func - 0x30</code> up into <code>func</code></strong> before calling <code>luaD_precall</code>. With our closure at <code>base+0x30</code> and <code>idx=0</code> it overwrote the closure with the slots at <code>base</code> and faulted. It is a <strong>fixed-shape method-call helper (<code>function + 2 args</code>)</strong>, not <code>luaD_call</code>.</p>
+<p><strong>Conclusion for pass 3:</strong> the only reliable primitive left is a real <code>luaD_call</code>/<code>lua_pcall</code>. Both are identifiable from the upstream build already on disk (<code>luau/build/libLuau.VM.a</code>, <code>ldo.cpp</code> + <code>lapi.cpp</code>) by structure, or by hooking the interpreter's LOP_CALL path and capturing the frame the VM itself builds. Do <strong>not</strong> call <code>luaD_precall</code> or <code>0x43ded33</code> directly.</p>
+<h4 id="10-3-pass-3-load-hijack-proven-in-game-execution-still-blocked">10.3 Pass 3 — load + hijack proven in-game, execution still blocked</h4>
+<p><strong>Script loading is constant during gameplay</strong> — 17,689 <code>luau_load</code> calls observed in one session, including the experience's own scripts:</p>
+<pre><code>=CorePackages…UIBlox.App.Navigation.ShortcutBar.ShortcutBar
+=Workspace.&lt;player&gt;.Animate.RunAnimate.Client
+=Workspace.sdjif9hgijfdgshif.Animate (44087)</code></pre>
+<p>That makes an in-game trigger trivial: hijack the first load whose name starts <code>=Workspace.</code>.</p>
+<p><strong>Hijack works end-to-end in-game:</strong></p>
+<pre><code>HIJACK game-script load 16902: =Workspace.memesense7373.Animate.RunAnimate.Client (570)
+poc load status=0</code></pre>
+<p>Our 110-byte payload (<code>print("SOBER HACKED BY DHZA (FEAT. DEEPSEEK)")</code>, header <code>0e03</code>) is accepted by the client's own loader, inside a running experience, through the engine's own call path.</p>
+<p><strong>But the client dies immediately after</strong>, before the chunk runs and before anything is printed — with the original chunkname <em>or</em> <code>=poc</code>, with a real script's <code>env</code>, without any signal handler installed, and <strong>with a chunk that cannot raise</strong> (<code>local x = 1; return x</code>). Since the hijack completes (<code>status=0</code> logged, function returns) the fault is in the engine's post-load coupling: it expects the returned closure/Proto to belong to the script instance it was loading (upvalue/debug/identity bookkeeping), and a foreign Proto breaks that.</p>
+<p><strong>So:</strong> loading arbitrary bytecode in-game: <strong>proven</strong>. Executing it through the engine's script path: <strong>not viable</strong>. The remaining route is the C API — <code>lua_pcall(L, 0, 0, 0)</code> on our closure — because it does its own frame setup and error protection and does not involve the engine's script bookkeeping at all. That is the one primitive still to be located.</p>
+<p><strong>[BUILD] Roblox's fork replaced Luau's <code>setjmp/longjmp</code> with C++ exceptions.</strong> <code>luaD_throw</code> (<code>0x2410ca5</code>) does not read <code>L-&gt;errorJmp</code>; it allocates an exception object, writes a vtable at <code>[rax]</code>, the <code>lua_State*</code> at <code>[rax+8]</code>, the status at <code>[rax+0x10]</code>, then throws. Consequences:</p>
+<ul><li>there is no <code>setjmp</code> call site anywhere in the Lua address range (the 26 hits are all crashpad/unrelated), which is why the <code>luaD_pcall</code> → <code>lua_pcall</code> climb via <code>setjmp</code> fails;</li><li><strong>unwinding crosses every frame on the stack</strong>, so any detour without valid CFI that sits between a throw and its handler will abort the process. All our naked asm hooks have no <code>.cfi_*</code> — a throw under one of them is a guaranteed crash. This is a strong candidate for the execution failures and must be fixed in any hook that can sit under a Lua error (<code>-fexceptions</code> + <code>.cfi_startproc/.cfi_endproc</code> around the shim, or route through a proper trampoline with CFI).</li></ul>
+<hr>
+<h3 id="11-the-call-primitive-what-actually-reproduces-the-engine-pass-205-220">11. The call primitive: what actually reproduces the engine (pass 205-220)</h3>
+<h4 id="11-1-the-engine-s-own-script-runner">11.1 The engine's own script runner</h4>
+<p>Found by locating the only non-wrapper caller of <code>luau_load</code>: <strong><code>0x42c94cc</code></strong>. It is the canonical sequence a script goes through:</p>
+<pre><code>42c9501  lea rdi,[0x42ca4ca]                  ; lua_Alloc callback (29 bytes)
+42c9508  xor esi,esi                          ; ud = NULL
+42c950a  call 0x228edc5                       ; lua_newstate(alloc, ud) -&gt; lua_State*
+42c9515  call 0x42ca2c7                       ; setup 1
+42c951d  call 0x42ca38e                       ; setup 2
+         ; source/std::string is argument rsi (SSO-aware read at r15)
+42c9547  call 0x22e4b72                       ; luau_load(L, "=&lt;name&gt;", data, size, 0)
+42c95ca  call 0x22e9432                       ; lua_resume(L, NULL, 0)   &lt;-- from == NULL
+42c95d3  cmp  eax,6 / cmp eax,1               ; error statuses handled by the caller</code></pre>
+<p>So: <strong>a fresh VM state per chunk, <code>luau_load</code>, <code>lua_resume(L, NULL, 0)</code>.</strong> Not <code>luaD_call</code>, not <code>lua_newthread(L)</code>, not the engine's live thread. This is also why every earlier attempt from a borrowed thread faulted.</p>
+<p><code>0x228edc5</code> is <code>lua_newstate</code> (takes the allocator + ud, returns <code>lua_State*</code>, 423 bytes). <code>0x42ca4ca</code> is the allocator callback.</p>
+<h4 id="11-2-proven-working">11.2 Proven working</h4>
+<p>Running the <em>client's own</em> bytecode through that sequence from inside the <code>luau_execute</code> hook returns <strong>status 2</strong> — i.e. the VM executed it and raised a normal Lua error. Client alive. The pipe (newstate → load → resume) is correct.</p>
+<h4 id="11-3-why-our-chunk-still-dies-opcode-numbering">11.3 Why our chunk still dies: opcode numbering</h4>
+<p>The interpreter's first dispatch:</p>
+<pre><code>32059d4  movzx edi, byte ptr [rdx]        ; rdx = ci-&gt;savedpc = Proto-&gt;code
+32059d7  lea r12, [0x6a309e0]             ; opcode table
+32059de  lea rdi, [r12+rdi*8]
+32059f3  jmp qword ptr [rdi]</code></pre>
+<p><code>0x6a309e0</code> is a 256-slot pointer table in <code>.data.rel.ro</code>. It holds <strong>95 non-zero entries</strong> (relocations at <code>0x6a309e0 .. 0x6a311d8</code>); every other slot is zero, and an unmapped opcode does <code>jmp 0</code>.</p>
+<p>Measured live:</p>
+<div class="table-wrap"><table><thead><tr><th>chunk</th><th>first opcode</th><th>slot has handler?</th></tr></thead><tbody><tr><td>client (<code>=CorePackages...LuauPolyfill</code>)</td><td><code>0xcf</code></td><td>yes</td></tr><tr><td>ours (<code>print("OLLIE_WAS_HERE_6767")</code>)</td><td><code>0x4f</code></td><td><strong>no</strong></td></tr></tbody></table></div>
+<p>On the crash the faulting <code>rdi</code> was exactly <code>base + 0x6a309e0 + 0x4f*8</code>, RIP = 0. So the client's opcode enum is <strong>not</strong> upstream Luau's; our compiled chunks die at the first dispatch. Bytecode container version matches (<code>0e 03</code>), the loader accepts the chunk (<code>status 0</code>), the Proto is well formed (<code>code</code> pointer valid) — only the opcode values differ.</p>
+<p>Client opcodes observed in a real chunk: <code>cf 4d 00 14 02 05 db e3 06 07 08</code> — i.e. the enumeration is sparse over 0..255, which is why the dispatch table has holes.</p>
+<h4 id="11-4-fault-rig-keep-this-it-is-what-made-the-pass-possible">11.4 Fault rig (keep this, it is what made the pass possible)</h4>
+<p>The hook installs <code>SIGSEGV/SIGBUS/SIGABRT/SIGILL/SIGFPE</code> handlers with <code>SA_SIGINFO|SA_ONSTACK</code>, a 64 KiB <code>sigaltstack</code>, and <code>siglongjmp</code> back to a <code>sigsetjmp</code> placed around the guest call. It re-installs the handlers <strong>before every call</strong>, because the client replaces them later in startup and then a second fault would kill the process without a report.</p>
+<p>On a fault it logs: signal, <code>si_addr</code>, RIP (with <code>guest+offset</code>), the argument registers, and a frame-pointer backtrace mapped to <code>guest+offset</code>. That is what turned "the client dies" into "<code>jmp [0x6a309e0 + opcode*8]</code> with an empty slot".</p>
+<p><code>hook_load</code>/<code>hook_exec</code> shims must still preserve <code>rdi,rsi,rdx,rcx,r8,r9,r10,r11,rax</code> and end with <code>jmp *g_&lt;x&gt;_t(%rip)</code> into a trampoline that replays whole stolen instructions (<code>luau_load</code> 17 bytes, <code>luau_execute</code> 20 bytes, <code>lua_resume</code> 13 bytes).</p>
+<h4 id="11-5-operational-note">11.5 Operational note</h4>
+<p>The home screen (<code>sober</code> with no deep link) is stable at 780-820 MB and loads plenty of Luau — use it for VM experiments. The deep-link join (<code>roblox://experiences/start?placeId=1818</code>) currently kills the client at ~0.6 s of client time (baseline, no hook, no preload), so it is not usable as a test bed right now.</p>
+</section>
+
+<section class="chapter" id="doc-chunk-environment">
+  <p class="chapter-meta">03 &middot; Shim.md</p>
+<h2 id="exec-shim-lua-the-chunk-environment-contract">exec/shim.lua — the chunk environment contract</h2>
+<p>The shim runs on the child thread before every user chunk. It builds the table that <code>luau_load</code> hands to the chunk as its environment, and it caches that table in <code>shared.__ollie_env</code> so <code>getgenv()</code> is stable for the life of a VM.</p>
+<p>The client blocks <code>getfenv</code>/<code>setfenv</code>, and <code>_G</code> here is Roblox's shared cross-script table, so every global is copied in <strong>by name</strong> at the top of the file. If a global is missing from that list the chunk sees <code>nil</code> for it.</p>
+<p>Two VMs alternate between injections. <code>shared</code> is per-VM, so <code>getgenv()</code> is one environment per VM, not one per process: a global written by one job is not visible to the next job if the pump lands on the other VM.</p>
+<h3 id="service-resolution">Service resolution</h3>
+<p><code>game</code> is a proxy. <code>game:GetService(name)</code> resolves the name as a <strong>property read on the real DataModel</strong> first, because Roblox's own <code>GetService</code> returns <code>nil</code> for services the calling thread lacks a capability for, while the property read succeeds.</p>
+<p>Three special cases exist because a generic stand-in breaks real scripts.</p>
+<h4 id="coregui-playergui">CoreGui → PlayerGui</h4>
+<p><code>game.CoreGui</code> is <code>nil</code> on this client (verified: <code>typeof(game.CoreGui) == "nil"</code> while <code>COREGUI:GetGuiObjectsAtPosition</code> works on PlayerGui).</p>
+<p>A no-op stub breaks Infinite Yield twice:</p>
+<ul><li><code>Services.CoreGui</code> is truthy, so IY's own <code>COREGUI = Services.CoreGui or PlayerGui</code> fallback never runs, and its ScreenGui is parented into a plain Lua table — the window never appears.</li><li><code>COREGUI:GetGuiObjectsAtPosition(x, y)</code> returns nothing, so <code>for _, gui in pairs(guisAtPosition)</code> in <code>checkTT</code> raises <code>invalid argument #1 to 'pairs' (table expected, got nil)</code> on every mouse move. <code>IYMouse.Move:Connect(checkTT)</code> makes that look like a fly bug.</li></ul>
+<p><code>PlayerGui</code> implements the same <code>BasePlayerGui</code> surface, is writable, and is what IY falls back to itself. The resolver returns a proxy over it (the proxy also turns a <code>nil</code> <code>GetGuiObjectsAtPosition</code> into <code>{}</code>).</p>
+<h4 id="userinputservice-desktop">UserInputService → desktop</h4>
+<p>Sober reports <code>Enum.Platform.Android</code>, so IY sets <code>IsOnMobile = true</code> and routes <code>fly</code>, <code>noclip</code>, <code>flyjump</code>, <code>vehiclefly</code> and others through its mobile implementations. <code>mobilefly</code> starts with</p>
+<pre><code class="language-lua">require(speaker.PlayerScripts:WaitForChild("PlayerModule"):WaitForChild("ControlModule"))</code></pre>
+<p>which a non-CoreScript thread is not allowed to require. The command sets <code>FLYING = true</code> before that line, then blocks — the command "succeeds", nothing moves, and no BodyGyro/BodyVelocity ever appears on the root.</p>
+<p>The <code>UserInputService</code> proxy answers <code>GetPlatform()</code> with <code>Enum.Platform.Windows</code>, so <code>table.find({Android, IOS}, ...)</code> is <code>nil</code>, <code>IsOnMobile</code> is false, and IY takes the desktop paths: physics fly via BodyGyro/BodyVelocity on <code>Humanoid.RootPart</code>, WASD read from <code>InputBegan</code>/<code>InputEnded</code>. Events and every other member pass through to the real service, so the shim's own <code>;</code> keybind is unaffected.</p>
+<h4 id="everything-else">Everything else</h4>
+<p>Unresolved services get a stub whose members are no-ops, <code>GetChildren</code> / <code>GetDescendants</code> / <code>GetGuiObjectsAtPosition</code> return <code>{}</code>, and <code>Parent</code> reads the DataModel. That keeps modules that only cache a service loading.</p>
+<h3 id="executor-globals">Executor globals</h3>
+<p>Beyond the real globals the shim provides:</p>
+<div class="table-wrap"><table><thead><tr><th>name</th><th>behaviour</th></tr></thead><tbody><tr><td><code>getgenv</code> / <code>getrenv</code> / <code>gethui</code></td><td>stable env / real <code>_G</code> / <code>PlayerGui</code></td></tr><tr><td><code>cloneref</code>, <code>newcclosure</code></td><td>identity</td></tr><tr><td><code>checkcaller</code></td><td><code>true</code></td></tr><tr><td><code>getnamecallmethod</code></td><td><code>nil</code></td></tr><tr><td><code>getconnections</code>, <code>getgc</code>, <code>getreg</code>, <code>getinstances</code>, <code>getnilinstances</code>, <code>getloadedmodules</code>, <code>getscripts</code>, <code>getrunningthreads</code></td><td><code>{}</code></td></tr><tr><td><code>identifyexecutor</code></td><td><code>"ollie", "1.0"</code></td></tr><tr><td><code>setthreadidentity</code>, <code>setclipboard</code>, <code>firetouchinterest</code>, <code>fireproximityprompt</code></td><td>no-op</td></tr><tr><td><code>getcustomasset</code></td><td>returns the path unchanged</td></tr></tbody></table></div>
+<p>The list-returning ones matter: IY installs its fallback with <code>missing("function", ...)</code>, which is a no-op returning nothing, and then does <code>for _, c in pairs(getconnections(sig))</code> / <code>pairs(getgc())</code>. Empty tables keep those paths inert instead of raising.</p>
+<h3 id="verified">Verified</h3>
+<ul><li><code>COREGUI</code> resolves to a real Gui container, <code>GetGuiObjectsAtPosition</code> returns a table, <code>getgenv().checkTT()</code> returns clean (no <code>ollie:4978</code>).</li><li><code>fly</code> → <code>BodyGyro</code> and <code>BodyVelocity</code> on <code>HumanoidRootPart</code>, <code>Humanoid.PlatformStand = true</code>, <code>FLYING = true</code>; <code>unfly</code> removes both and clears the flag.</li><li><code>execCmd("speed 111")</code> → WalkSpeed 111.</li><li>Client log: 0 <code>sendto failed</code>, 0 disconnects across all of the above.</li></ul>
+<h3 id="native-bridge-httpget-and-loadstring">Native bridge — <code>HttpGet</code> and <code>loadstring</code></h3>
+<p>The client cannot do either of these on its own:</p>
+<ul><li><code>HttpService:GetAsync</code> answers <code>Http requests can only be executed by game server</code> from any thread in the game, and <code>HttpEnabled</code> cannot be turned on. <code>game:HttpGetAsync</code> exists but answers <code>only available in non-networked DMs</code>.</li><li>There is no compiler in the binary. <code>loadstring</code> and <code>load</code> are <code>nil</code>, and the parser strings (<code>Expected 'end'</code>, <code>unexpected symbol</code>) are absent from the image. <code>luau_load</code> only ever <em>deserialises</em>.</li></ul>
+<p>So the shim yields and the hook does the work. <code>lua_yield</code> leaves the yielded values at <code>[L-&gt;base, L-&gt;top)</code> (<code>ldo.cpp</code>: <code>L-&gt;base = L-&gt;top - nresults</code>), which makes a positional request/reply protocol possible:</p>
+<pre><code class="language-lua">-- shim
+local ok, value = coroutine.yield(op, a, b)</code></pre>
+<pre><code class="language-c">/* hook, rpc_dispatch() */
+base = [L+0x78]; top = [L+0x80];          /* yielded values */
+op   = string at base;  a1 = base+16;  a2 = base+32;
+... perform ...
+push_bool(L, true); push_string(L, body);  /* then lua_resume(L, from, 2) */</code></pre>
+<p><code>lua_resume(L, from, nargs)</code> takes the arguments from <code>L-&gt;top - nargs</code>, so pushing the result and resuming continues the same Lua thread exactly where it yielded. <code>resume_with_bridge()</code> loops that until a yield that is not ours (<code>task.wait</code>, <code>os.time</code>-style scheduler yields) comes back, which is then handed to the client's scheduler untouched.</p>
+<h4 id="pieces">Pieces</h4>
+<div class="table-wrap"><table><thead><tr><th>piece</th><th>where</th></tr></thead><tbody><tr><td><code>lua_pushlstring</code></td><td><code>libroblox.so+0x22cb754</code> (profile key <code>pushlstring</code>)</td></tr><tr><td><code>luaS_newlstr</code></td><td><code>+0x22ca469</code>, called by it</td></tr><tr><td>HTTP</td><td>host <code>libcurl.so.4</code> via <code>dlopen</code>, already loaded by the client</td></tr><tr><td>compiler</td><td>Luau's <code>Luau::compile</code>, statically linked into <code>exec_hook.so</code></td></tr></tbody></table></div>
+<p><code>lua_pushlstring</code> was found by its body, not by a string: it checks GC debt, checks stack room, calls <code>luaS_newlstr</code>, stores the <code>TString*</code> at <code>[top]</code>, sets <code>[top+0xc] = 5</code> and adds <code>0x10</code> to <code>[L+0x80]</code>. The profile entry is validated against the prologue (<code>55 48 89 E5</code>) before it is used, and the AOB signature is in <code>tools/aob/signatures.json</code> so a client update regenerates it.</p>
+<p><code>loadstring</code> also has to widen the 280-byte loader guard for its own load, the same way the job path does — without it anything larger than 280 bytes returns status 1. It pushes the shim table as the load environment, so a bootstrap like <code>loadstring(game:HttpGet(url))</code> lands in the executor environment and sees <code>getgenv</code>, <code>HttpGet</code>, <code>loadstring</code>, <code>game</code> and <code>identifyexecutor</code>.</p>
+<h4 id="limitation">Limitation</h4>
+<p>The yield has to come from the thread the hook resumed. Called from a <code>task.spawn</code> coroutine, the yield goes to the client's scheduler instead, the reply arrives as <code>nil</code>, and the shim raises <code>executor: &lt;op&gt; has to run on the chunk's main thread</code>. <code>loadstring</code> inside IY's own spawned tasks therefore degrades; from the top level of a chunk it is fine.</p>
+<h4 id="verified-2">Verified</h4>
+<p>One chunk, straight from the requested bootstrap:</p>
+<pre><code>game:HttpGet(".../master/source")   -&gt; string, 505383 bytes
+loadstring(that)()                  -&gt; IY_LOADED true, execCmd function, Cmdbar userdata
+execCmd("speed 111")                -&gt; SPEED 111
+getgenv().checkTT()                 -&gt; true, nil
+execCmd("fly")                      -&gt; BodyGyro on HumanoidRootPart, FLYING true
+execCmd("unfly")                    -&gt; FLYING false</code></pre>
+<p>Client log: 0 <code>sendto failed</code>, 0 disconnects.</p>
+<h4 id="not-yet-bridged-commands-that-stay-inert">Not yet bridged (commands that stay inert)</h4>
+<p><code>firetouchinterest</code>, <code>fireproximityprompt</code>, <code>getconnections</code>, <code>getgc</code>, <code>hookfunction</code>, <code>hookmetamethod</code>, <code>writefile</code>/<code>readfile</code> and the rest of the file API. Each of them is now one case in <code>rpc_dispatch</code> plus a shim wrapper — the string path (<code>lua_pushlstring</code>) and the resume protocol already exist.</p>
+<h3 id="http-surface-client-side-game-settings-irrelevant">HTTP surface — client-side, game settings irrelevant</h3>
+<p>The fetch is performed by <code>libcurl</code> <strong>inside the client process</strong>. <code>HttpService</code>, <code>HttpEnabled</code> and the experience's own HTTP policy are never consulted, which is the behaviour every executor ships:</p>
+<pre><code>HttpEnabled                       -&gt; false
+game:HttpGet(source url)          -&gt; 505383 bytes
+request({Url=...})                -&gt; table, Success true, StatusCode 200</code></pre>
+<p>Exposed names:</p>
+<div class="table-wrap"><table><thead><tr><th>name</th><th>result</th></tr></thead><tbody><tr><td><code>game:HttpGet(url)</code> / <code>game.HttpGetAsync</code> / <code>game.httpget</code></td><td>body string</td></tr><tr><td><code>global HttpGet</code>, <code>httpget</code>, <code>http_get</code></td><td>body string</td></tr><tr><td><code>request{Url, Method, Headers, Body}</code></td><td><code>{Success, StatusCode, StatusMessage, Body, Headers}</code></td></tr><tr><td><code>http_request</code>, <code>syn.request</code></td><td>same <code>request</code></td></tr><tr><td><code>http.get(url)</code> / <code>http.request</code></td><td>body / same <code>request</code></td></tr></tbody></table></div>
+<p>The request spec rides in the second bridge argument so the protocol stays at two strings — <code>"METHOD\nHeader: v\n…\n\nBODY"</code> — which the hook parses into <code>CURLOPT_CUSTOMREQUEST</code>, a <code>curl_slist</code> of headers and <code>CURLOPT_POSTFIELDS</code>/<code>POSTFIELDSIZE</code>. Status comes from <code>CURLINFO_RESPONSE_CODE</code>; headers are captured with <code>CURLOPT_HEADERFUNCTION</code> and turned into a table on the Lua side. Redirects are followed, TLS verification is off (no CA bundle in the sandbox), timeout 30 s, Accept-Encoding on.</p>
+<p>Verified against a live networked experience:</p>
+<pre><code>POST https://httpbin.org/post  -&gt; Success true, StatusCode 200, body 424 bytes
+REQH content-type              -&gt; text/plain; charset=utf-8</code></pre>
+<h3 id="level-4-surface">Level-4 surface</h3>
+<p>Everything below is live in <code>exec/shim.lua</code> and, where it needs the process, in <code>exec/exec_hook.cpp</code>.</p>
+<h4 id="file-api-native-sandboxed">File API (native, sandboxed)</h4>
+<p>The bridge carries the <code>(path '\n' data)</code> payload in the second yield slot, and that slot was bounded at 512 bytes. Anything larger read back as an empty string, <code>fopen("")</code> failed and <code>writefile</code> returned <code>open failed</code>. Infinite Yield's <code>IY_FE.iy</code> is 552 bytes, so every fresh install hit its "writefile is not working" popup and fell back to factory settings. Both yield slots are now bounded at 8 MB. Verified: 50000-byte round trip, <code>IY_FE.iy</code> written, <code>nosaves = false</code>.</p>
+<p><code>writefile</code>, <code>appendfile</code>, <code>readfile</code>, <code>delfile</code>, <code>isfile</code>, <code>isfolder</code>, <code>makefolder</code>, <code>delfolder</code>, <code>listfiles</code>, <code>loadfile</code>, <code>getcustomasset</code>.</p>
+<p>The hook owns one directory — <code>scratch/execfs</code> — and the shim reaches it through the <code>fs</code> bridge op. Paths are relative, <code>..</code> is refused, parents are created on write, <code>delfolder</code> recurses. <code>listfiles</code> returns <code>{ {name=…, type="file"|"folder"} }</code>, built by splitting the newline/tab list the hook returns (no Lua table API needed in C). <code>loadfile</code> is <code>readfile</code> + <code>loadstring</code>.</p>
+<h4 id="getrenv"><code>getrenv</code></h4>
+<p>The bridge pushes the <strong>parent</strong> thread's globals table (<code>[parent+0x68]</code>) as a real Table TValue, so <code>getrenv()</code> returns the game environment rather than Roblox's shared <code>_G</code>.</p>
+<h4 id="crypt">crypt</h4>
+<p><code>crypt.base64encode</code>, <code>base64decode</code>, <code>hash</code>, <code>hmac</code>, <code>encrypt</code>, <code>decrypt</code>, <code>generatebytes</code>, <code>generatekey</code>, <code>random</code>.</p>
+<p>base64 is table-driven; SHA-256 is a straight FIPS 180-4 port over <code>bit32</code> (<code>rrotate</code>/<code>rshift</code>/<code>band</code>/<code>bxor</code>/<code>bnot</code>), used raw inside HMAC and as hex for <code>hash</code>/<code>hmac</code>. <code>encrypt</code>/<code>decrypt</code> are a SHA-256 counter keystream XOR, so they round-trip and the ciphertext differs from the plaintext. Only <code>sha256</code> is implemented; anything else raises.</p>
+<h4 id="classification">Classification</h4>
+<p><code>iscclosure</code> / <code>islclosure</code> split on <code>debug.info(f, "s") == "[C]"</code>, which is how Luau reports a C closure. <code>newcclosure</code> returns a distinct Lua wrapper that forwards. <code>newlclosure</code> is identity. <code>iscclosure</code> on a wrapper therefore reports <code>false</code> — a real C closure needs <code>lua_pushcclosure</code>, which is not in the profile.</p>
+<p><code>debug</code> is a <strong>readonly table</strong> in this client (<code>attempt to modify a readonly table</code>); the shim copies it and exposes the copy with <code>getinfo</code> and <code>isvalidlevel</code> added.</p>
+<h4 id="enumeration">Enumeration</h4>
+<p><code>getinstances</code> = <code>game:GetDescendants()</code> + CoreGui descendants (deduped). <code>getnilinstances</code> returns an empty list — detached Instances are not reachable without a heap walk. <code>getscripts</code> / <code>getrunningscripts</code> filter descendants by <code>IsA("LuaSourceContainer")</code>. <code>getloadedmodules</code> returns <code>{}</code>.</p>
+<h4 id="export-table">Export table</h4>
+<p><code>build.sh</code> now pins the dynamic symbol table with a version script (<code>exec/exec_hook.map</code>): only <code>sendto sendmsg connect sigaction pthread_create pthread_setname_np</code> are global, everything else <code>local: *</code>. The old <code>--exclude-libs,ALL</code> check could still leak a COMDAT from static libstdc++ or Luau; the version script cannot.</p>
+<h4 id="iy-rebinds-its-own-filesystem-globals">IY rebinds its own filesystem globals</h4>
+<p><code>waxwritefile, waxreadfile = writefile, readfile</code> runs at the top of IY, then it replaces the globals with wrappers that call <code>wax*</code> — a global lookup. A second load in the same env therefore makes <code>waxwritefile</code> point at the wrapper itself and <code>writefile(...)</code> recurses to <code>stack overflow</code> at IY:29. The shim's IY cleanup now restores <code>writefile</code>/<code>readfile</code> from <code>__ollie_fs_write</code> / <code>__ollie_fs_read</code> and clears <code>waxwritefile</code>/<code>waxreadfile</code> before the load, so a reload looks like a first load.</p>
+<h4 id="environment-cache">Environment cache</h4>
+<p><code>shared.__ollie_env</code> carries <code>__ollie_env_rev</code>; bump <code>SHIM_REV</code> in the shim when you edit it, or the per-VM cache keeps serving the table built from the previous file. <code>run_shim</code> re-reads <code>shim.luac</code> per job, so a shim edit needs no restart — only the revision bump.</p>
+<h3 id="unc-surface">UNC surface</h3>
+<p><code>shim.lua</code> now defines the Unified Naming Convention environment (<code>unified-naming-convention/NamingStandard</code>, <code>UNCCheckEnv.lua</code>).</p>
+<h4 id="native-string-in-string-out">Native (string in, string out)</h4>
+<p><code>exec/unc_hash.h</code> implements MD5, SHA-1, SHA-256, SHA-384, SHA-512 and SHA3-224/256/384/512; <code>exec/unc_lz4.h</code> implements the LZ4 block format. The string bridge ops are <code>hash</code>, <code>lz4</code> and <code>compile</code> (source to remapped bytecode, used by <code>getscriptbytecode</code>). The constant tables in <code>exec/unc_hash_tables.h</code> are generated by <code>tools/gen_hash_tables.py</code>, and <code>exec/hashcheck.cpp</code> verifies every digest against <code>hashlib</code> plus LZ4 round-trips.</p>
+<h4 id="closure-hooks">Closure hooks</h4>
+<p><code>hookfunction</code> / <code>replaceclosure</code> use the native <code>hook</code> op, the one bridge request that carries TValues instead of strings. No layout is assumed: the shim hands over three Lua closures with known chunk names plus a C closure, and <code>do_hook</code> accepts a Closure/Proto offset only when those names resolve through <code>Proto-&gt;source</code> at the same offsets for every sample. It then swaps the target's Proto for a compiled stub that calls the replacement through <code>shared.__ollie_hooks</code>, and returns a carrier closure retargeted at the original Proto with the original upvalues copied into it. More than 32 upvalues, or a layout that fails any check, is refused before a byte is written. C closures are refused.</p>
+<p><code>hookmetamethod</code> patches a writable table metatable directly. An Instance's metatable is locked by the engine and is refused; <code>getnamecallmethod</code> stays <code>nil</code>.</p>
+<p>The native op only exists in the rebuilt <code>exec_hook.so</code>, so the client must be reinjected after changing it; the shim alone is read from disk per execute.</p>
+<p><code>crypt.generatebytes</code>/<code>generatekey</code> return base64, as the convention's callers decode them; <code>crypt.encrypt</code> returns <code>(ciphertext, iv)</code> and <code>decrypt</code> reproduces the plaintext with the same key/IV (SHA-256 counter keystream, not AES).</p>
+<h4 id="lua-only-approximations">Lua-only approximations</h4>
+<div class="table-wrap"><table><thead><tr><th>name</th><th>behaviour</th></tr></thead><tbody><tr><td><code>cloneref</code> / <code>compareinstances</code></td><td>forwarding proxy; <code>typeof</code> stays <code>Instance</code></td></tr><tr><td><code>cache.*</code></td><td>executor-side cache view (the client's instance cache is not writable)</td></tr><tr><td><code>newcclosure</code></td><td>distinct wrapper tagged so <code>iscclosure</code> reports true</td></tr><tr><td><code>isexecutorclosure</code></td><td>true for our wrappers and any Luau closure from a chunk we compiled</td></tr><tr><td><code>getnilinstances</code></td><td>bounded list of <code>Instance.new</code> results with <code>Parent == nil</code></td></tr><tr><td><code>getthreadidentity</code> / <code>setthreadidentity</code></td><td>per-Lua-thread value; Roblox's C capability mask is untouched</td></tr><tr><td><code>getcustomasset</code></td><td><code>rbxasset://execfs/&lt;path&gt;</code></td></tr><tr><td><code>Drawing</code></td><td>Roblox UI objects in <code>gethui()</code> (already present)</td></tr><tr><td><code>WebSocket.connect</code></td><td>shape-compatible object; <code>Send</code> raises, no transport</td></tr></tbody></table></div>
+<h4 id="present-but-refusing-engine-layout-not-exposed">Present but refusing (engine layout not exposed)</h4>
+<p><code>getrawmetatable</code>/<code>setrawmetatable</code> on locked Instances, <code>getnamecallmethod</code>, <code>debug.getconstant(s)</code>, <code>setconstant</code>, <code>getproto(s)</code>, <code>getstack</code>, <code>setstack</code>, <code>getupvalue(s)</code>, <code>setupvalue</code>, <code>gethiddenproperty</code>/<code>sethiddenproperty</code>, <code>getconnections</code>, <code>getcallbackvalue</code>, <code>getsenv</code>, <code>setfpscap</code>, <code>setreadonly</code> (cannot unfreeze). Each exists and raises a clear error rather than returning a wrong value.</p>
+<h4 id="threads">Threads</h4>
+<p>The bridge only serves threads the hook resumed, recorded per execution in <code>shared.__ollie_bridge_threads</code> (cache hits included, every run gets a fresh child thread).</p>
+<p><code>task.spawn(thread)</code> — what UNC-style harnesses use — is driven by the shim: the thread runs on the chunk thread, its bridge requests are relayed straight through, and any other yield becomes a one-tick <code>wait(0)</code>. That is why the Vyperia suite's <code>bounded()</code> workers can use <code>readfile</code>/<code>hash</code>/<code>lz4</code> at all.</p>
+<p><code>task.spawn(fn)</code> still delegates to the client scheduler. A bridge call inside one now refuses with <code>executor: &lt;op&gt; has to run on the chunk's main thread</code> before the yield; letting the raw op string reach <code>SchedulerHostConfig</code> faults the client with <code>attempt to call a table value</code>. Full support needs the hook to own client resumes (<code>lua_resume</code> is in the profile; detour it the way <code>luau_load</code> is detoured).</p>
+<h3 id="infinite-yield-and-reloads">Infinite Yield and reloads</h3>
+<p><code>env.IY_DEBUG</code> is <strong>false</strong>. It used to be true so IY's pcall-wrapped errors would surface, but that flag also disables IY's own re-entry guard:</p>
+<pre><code class="language-lua">if IY_LOADED and not _G.IY_DEBUG then return end</code></pre>
+<p>With the flag true, pasting the bootstrap a second time in one VM re-runs the whole script. IY's <code>create()</code> table is built before <code>currentShade1</code> is assigned (<code>create()</code> at ~2300, <code>currentShade1 = Color3.fromRGB(36,36,37)</code> at ~2927), so on the first pass the entry <code>{49,"Frame",{currentShade1, ...}}</code> has a <code>nil</code> array element and no key <code>1</code>. On a reload that global still exists, the element becomes a real <code>Color3</code>, <code>pairs(v[3])</code> yields the numeric key, and IY dies at line 1975 with <code>invalid argument #2 (string expected, got number)</code>. Upstream's ordering bug, only reachable on a reload — every other executor returns early instead, which is what the flag now does.</p>
+<p>Verified: fresh load gives <code>IY_LOADED true</code>, <code>execCmd function</code>; a reload with the flag false returns in <code>RELOAD true loaded</code> with no error.</p>
+<h3 id="infinite-yield-the-console-never-saw-enter">Infinite Yield: the console never saw Enter</h3>
+<p>Verified live with the client running:</p>
+<pre><code>N0 execCmd= function isClipped= true      -- after ~35 s, IY fully initialised
+N1 after console isClipped= false         -- ";noclip" typed + released, it ran</code></pre>
+<p>Two separate things were wrong.</p>
+<p><strong>1. Init takes ~30 s.</strong> <code>IY_LOADED</code> is set on the first line and <code>Cmdbar</code> exists by line 166, but <code>execCmd</code> is only defined at line 5145. Probing at 12 s reports <code>execCmd = nil</code>, which looks exactly like a hung init and is not — give it half a minute.</p>
+<p><strong>2. Enter never reached the command bar.</strong> The client delivers <code>Return</code> to the focused TextBox with <code>processed = true</code> and never fires <code>FocusLost(enterPressed = true)</code> by itself, so the console took focus, accepted typing, and sat open forever. The shim's <code>InputBegan</code> handler now checks <code>Enum.KeyCode.Return</code> / <code>KeypadEnter</code> <strong>before</strong> the <code>processed</code> early-out and calls <code>Cmdbar:ReleaseFocus(true)</code> when the bar is focused. That is precisely what IY's <code>FocusLost</code> handler waits for, so the command runs and the bar closes.</p>
+<p><code>execCmd(cmd, speaker)</code> needs the player argument; <code>execCmd("noclip")</code> alone leaves <code>speaker</code> nil and the handler bails. The console path passes <code>Players.LocalPlayer</code> for you.</p>
+<h3 id="infinite-yield-reload-cleanup">Infinite Yield: reload cleanup</h3>
+<p><code>loadstring</code> clears <code>currentShade1/2</code> and <code>currentText1/2</code> before running an IY source. Those are assigned at ~2927, after <code>create()</code> at ~2300, and survive in the cached environment, so a second load turned <code>{currentShade1, ...}</code> into a real array element and <code>create()</code> died at <code>IY:1975</code>. Clearing them makes every load behave like the first.</p>
+<h3 id="scheduler-yields-the-frozen-intro">Scheduler yields: the frozen intro</h3>
+<p><code>resume_with_bridge()</code> returns as soon as <code>rpc_dispatch()</code> reports a yield that is not a bridge request, and <code>run_on_thread()</code> used to report <code>yielded (status 1)</code> and forget the thread. That thread was created with <code>lua_newthread</code> and resumed by the hook, so the client's task scheduler never owns it: <code>wait()</code>, <code>task.wait()</code> and <code>:Wait()</code> suspend it forever.</p>
+<p>Infinite Yield hits that at startup. It draws its shell first (title, <code>Cmdbar</code> at IY:166) and yields before the logo intro and before <code>execCmd</code> (IY:5145), so the symptom is exactly "the panel appears, the intro never runs, no command does anything".</p>
+<p><code>run_on_thread()</code> now keeps the suspended thread referenced on the client's stack (<code>SUSP job N kept alive</code>) and <code>on_exec</code> gives it one resume per client Lua tick through the same bridge (<code>SUSP job N done</code>). A <code>wait()</code> therefore returns on the next tick with <code>0</code> as its elapsed time, and a <code>:Wait()</code> signal sees <code>0</code> as its argument. Bounded at four concurrent jobs and 4,000,000 resumes each.</p>
+<p>One VM only. The client hosts more than one Luau VM and <code>getgenv()</code> is per VM, so a job that landed on the other one saw an empty environment: <code>IY_LOADED</code> nil, <code>execCmd</code> nil, no window. The first job now pins the executor to its VM (<code>VMPIN gt=0x...</code>) in <code>run_on_thread</code>, and <code>on_exec</code> refuses to pump or resume anything from a different globals table. Verified: IY loaded in one job, <code>execCmd("speed 111")</code> from the next, <code>WalkSpeed</code> 111.</p>
+<p><code>task.wait</code> could not ride that pump: it registers the thread in the task library's waiting set and expects that library to wake it. A thread this hook created is never dequeued, so the flag stays set and the next call raises <code>Cannot call task.wait on a thread that is already 'waiting' in the task library</code>. The shim now exposes <code>task</code> as a proxy whose <code>wait</code> is the legacy <code>wait()</code> — no registry, works from any thread, and equally valid inside a <code>task.spawn</code> coroutine. Every other member passes through.</p>
+<p>Verified 2026-11-28:</p>
+<pre><code>W0 start / W1 after wait / W2 after task.wait / W3 spin done
+Y0 load begin
+Y1 returned ok=true err=nil
+Y2 iy=true exec=function bar=userdata
+Y3.1 exec=function prefix=;</code></pre>
+<p>IY init now completes in ~0.3 s (the old ~35 s figure was the intro's waits being treated as dead time).</p>
+<h3 id="the-instance-tag-rule-no-lua-table-ever-stands-in-for-an-engine-value">The Instance-tag rule — no Lua table ever stands in for an engine value</h3>
+<p>Arsenal (place 286090429, ScriptBlox <code>daddy.it.com/scripts/Arsenalsc/</code>, 866 KB wearedevs VM) refused to run with</p>
+<pre><code>invalid argument #3 (Instance expected, got table)</code></pre>
+<p>every time, with no usable traceback (<code>pro:1</code> for every frame, because the whole protected chunk is one line).</p>
+<p>Cause: the shim's <code>game</code> proxy answered anything it did not know with a stand-in table — a per-service <code>makeStub</code> for <code>GetService</code> misses, a <code>wrapCoreGui</code> table for <code>CoreGui</code>, a <code>wrapUIS</code> table for <code>UserInputService</code>. Roblox validates the argument tag in C, so the moment any of those tables reached an engine member call the chunk died at the call, not at the lookup. The protect had meanwhile loaded its own stages through our <code>loadstring</code> (ScriptBlox analytics + SHA-256), so the failing frame belonged to the payload, not to the loader.</p>
+<p>Fix in <code>exec/shim.lua</code> (<code>SHIM_REV</code> 25): <code>getService</code> returns the DataModel's own service, or the real <code>PlayerGui</code> for <code>CoreGui</code>, or <code>nil</code>. <code>game.&lt;missing&gt;</code> returns <code>nil</code>. No stub tables, no forwarding proxies for services.</p>
+<p>Verified 2026-11-29 against the client joined to Arsenal:</p>
+<pre><code>status 0
+PlayerGui.ArsenalGui  Enabled=true, 271 descendants
+TextButtons: [DEL] Hide | ESP | COMBAT | MOVEMENT | TROLL | MISC | DISCORD</code></pre>
+<p>Second, separate failure found on the way: a stale cached environment. The shim env is cached in <code>shared.__ollie_env</code> behind <code>SHIM_REV</code>, so an edit that is not accompanied by a revision bump keeps being shadowed by the table built from the previous shim, and every symptom of the old build persists. Bump <code>SHIM_REV</code> in the same commit as any behavioural change here.</p>
+<p>Also observed: after roughly a dozen 866 KB fetches in one session the client's Lua heap answers <code>runtime error (status 4): not enough memory</code> for <em>every</em> job, including the shim itself. That is not script-specific; restart the client.</p>
+<h3 id="p1-fixes-unc-baseline-pass-2026-11-29">P1 fixes (UNC baseline pass, 2026-11-29)</h3>
+<ul><li><code>getscripts</code>/<code>getrunningscripts</code> now return only <code>ModuleScript</code>/<code>LocalScript</code>. Iterating <code>LuaSourceContainer</code> also collected server <code>Script</code>s, and the convention's check asserts on the first element.</li><li><code>lz4decompress</code>: shim sends <code>decompress:&lt;size&gt;</code>, the hook parsed <code>d:</code> and fell through to the compress branch, so a decompress returned compressed bytes. Both spellings parse now.</li><li><code>hookfunction</code> layout probe: the one-upvalue probe closure (<code>local u = "..." return function() return u end</code>) and the 32-upvalue carrier were constant folded, so both owned zero upvalues and <code>probe_layout</code> refused with "Closure upvalue count not recognised". The probe value is now <code>table.concat{...}</code> and the carrier initialises from <code>tick()+i</code>, which cannot be folded. The carrier-slot check no longer requires empty slots, only readable ones. The swap itself verifies (<code>target()</code> → replacement, <code>ref()</code> → original, <code>clonefunction</code> intact), but the run left the guest's <code>LCtx</code> holding <code>0x6464646464646464</code> and the client died in the next job, so the write path is opt-in: <code>scratch/hook_write</code> for the hook and <code>getgenv().__ollie_hook_write = true</code> for the shim.</li></ul>
+</section>
+
+<section class="chapter" id="doc-live-injection">
+  <p class="chapter-meta">04 &middot; Live_injection.md</p>
+<h2 id="live-injection-into-a-running-sober-client">Live injection into a running Sober client</h2>
+<p>Everything here was measured on client build 2.745.1142 / RobloxGitHash 7180aa07 (2026-11-27). RVAs match <code>exec/exec_hook.cpp</code>.</p>
+<h3 id="what-live-injection-means-here">What "live injection" means here</h3>
+<p><code>exec/live_inject</code> + <code>exec/sup_stage.so</code> load <code>exec_hook.so</code> into the <strong>already running</strong> game process. No <code>/etc/ld.so.preload</code>, no relaunch, no restart, no loader configuration. Sober is started normally.</p>
+<pre><code>flatpak run ... --command=sh org.vinegarhq.Sober -c 'exec sober'    # clean start
+exec/live_inject --lib .../sup_stage.so --launch &lt;that command&gt;     # after boot</code></pre>
+<p><code>live_inject</code> waits for the Sober supervisor to appear, attaches to it with ptrace, and remote-<code>dlopen</code>s <code>sup_stage.so</code> inside it. The stage then reaches the guest from inside the supervisor, which is the only process in the tree with a ptrace relationship to the game.</p>
+<h3 id="the-walls-measured-each-with-a-receipt">The walls, measured (each with a receipt)</h3>
+<p><strong>1. The guest is non-dumpable and has zero capabilities.</strong></p>
+<pre><code>/proc/&lt;game&gt;/fd            dr-x------ root root     -&gt; dumpable = 0
+/proc/&lt;game&gt;/status        CapEff: 0000000000000000
+/proc/&lt;game&gt;/status        TracerPid: &lt;supervisor&gt;</code></pre>
+<p>Consequence (<code>kernel/ptrace.c: ptrace_access_vm</code>): the dumpable check rejects <code>PTRACE_PEEKDATA/POKEDATA</code> <strong>even for the tracer</strong>, with <code>EIO</code>. Registers (<code>GETREGS/SETREGS</code>), <code>CONT</code>, <code>DETACH</code> still work. That is why an earlier attempt to hook the supervisor's tracer loop and write guest memory produced <code>EIO</code> on every peek.</p>
+<p><strong>2. ptrace is per-thread.</strong> A thread other than the one that forked/attached the guest gets <code>ESRCH</code>. Measured with a two-thread probe:</p>
+<pre><code>main:   GETREGS rc=0      (Success)
+thread: GETREGS rc=-1     errno=3 (No such process)</code></pre>
+<p>The stage therefore installs a <code>SIGUSR2</code> handler and signals every thread of the supervisor; the handler runs in the tracer thread's context, where ptrace against the guest is legal.</p>
+<p><strong>3. The supervisor's syscalls are raw.</strong> It is built on inline <code>syscall</code> instructions (no libc <code>ptrace()</code>/<code>syscall()</code> calls), so libc detours never fire:</p>
+<pre><code>STAGE no injection after 120s (ptrace calls=0, syscall calls=0)</code></pre>
+<p><strong>4. The one rootless lever: make the guest dumpable.</strong> A stopped guest thread parked in a blocking libc syscall (<code>futex</code> 202, <code>clock_nanosleep</code> 230, <code>epoll_pwait</code> 281, ...) is pointed at <code>prctl(PR_SET_DUMPABLE, 1)</code> by rewriting <code>RIP</code>; its <code>ret</code> lands back on the wrapper's own stack slot, so the thread returns to its caller. After that, <code>/proc/&lt;pid&gt;/fd</code> is owned by the user and <code>PTRACE_PEEKDATA</code> works. <code>live_inject</code>'s sibling evidence: the guest's <code>/proc/&lt;pid&gt;/fd</code> is owned by the invoking user (<code>dr-x------ &lt;user&gt; &lt;user&gt;</code>), so <code>PTRACE_PEEKDATA</code> succeeds.</p>
+<p><strong>5. x86-64 PEEKDATA takes an output pointer.</strong> <code>ptrace(PTRACE_PEEKDATA, pid, addr, &amp;word)</code> — passing <code>NULL</code> returns <code>EFAULT</code>. This cost an hour; it is the difference between a working reader and one that reports the dumpable wall.</p>
+<h3 id="the-write-itself">The write itself</h3>
+<p>With memory access open, the stage does not hijack registers. It writes a tiny call-through stub into zero fill inside the guest image (<code>guest+0x211226</code>, a 3.5 KB run of zeros in <code>.text</code>) and retargets the <strong>entry of <code>lua_resume</code></strong> (<code>guest+0x22e9432</code>, prologue <code>55 48 89 e5 41 57</code>) at it:</p>
+<pre><code>push rdi..r11, rax           ; preserve the loader's arguments
+mov  rdi, &lt;path&gt;             ; exec_hook.so inside scratch
+mov  esi, 2                  ; RTLD_NOW
+mov  rax, &lt;guest dlopen&gt;
+call rax
+pop  rax..rdi
+&lt;replay the 6 stolen bytes&gt;  ; push rbp; mov rbp,rsp; push r15
+jmp  lua_resume+6</code></pre>
+<p><code>lua_resume</code> is chosen because it is hot (every coroutine resume), it is <strong>not</strong> one of the two sites <code>exec_hook.so</code> itself detours (so no self-conflict), and its first six bytes end on an instruction boundary. The entry patch is a 5-byte <code>jmp rel32</code> plus one <code>nop</code>, written as one aligned 8-byte read-modify-write.</p>
+<p>After the hook's own log shows <code>exec_hook load</code>, the stage writes the original 8 bytes back and zeroes the cave, so the client is left as it was found.</p>
+<p>Because the patched entry is hot, all guest threads are stopped (one <code>SIGURG</code> each) before the patch and before the restore; their stops queue on the tracer, which is parked inside the stage's signal handler.</p>
+<h3 id="status">Status</h3>
+<p><strong>[LIVE, once]</strong> the whole chain ran: hook dlopened into the running guest, <code>LISTEN 127.0.0.1:6767</code>, jobs served, client alive.</p>
+<pre><code>STAGE guest pid=3 base=0x7f4f5ec9f000 libc=0x7f5080a00000 dlopen=0x7f5080a98380
+STAGE patched lua_resume guest+0x22e9432 -&gt; cave guest+0x211226
+# exec_hook.log
+==== exec_hook load pid=3
+pid=3 base=0x7ff62e0dd000 armed load=0 exec=-1 probe=-1 (mode 105)
+LISTEN 127.0.0.1:6767</code></pre>
+<p><strong>Reliability is not there yet.</strong> Two known failure modes:</p>
+<ul><li><strong>prctl hijack misses.</strong> It only lands when the stopped thread is parked in a wrapper (<code>futex</code>/<code>clock_nanosleep</code>). When it misses, the stage keeps hunting; <code>STAGE pointed thread at prctl(...)</code> lines without a following <code>peek</code> success mean the guest is still non-dumpable.</li><li><strong>Patch race.</strong> If a guest thread is executing the first six bytes of <code>lua_resume</code> while the write lands, it decodes a half-written instruction and the client dies. Stopping every thread first narrows this to threads created or in uninterruptible sleep during the window.</li></ul>
+<p>Until both are deterministic, <code>Inject (preload)</code> in <code>rbxexec</code> is the shipping path and <code>Inject (live)</code> is the experimental one.</p>
+<h3 id="files">Files</h3>
+<div class="table-wrap"><table><thead><tr><th>file</th><th>role</th></tr></thead><tbody><tr><td><code>exec/live_inject.c</code> → <code>live_inject</code></td><td>attach + remote <code>dlopen</code> into a dumpable process; <code>--launch</code> keeps the target a descendant so <code>kernel.yama.ptrace_scope=1</code> allows the attach; publishes guest image/libc bases for the stage</td></tr><tr><td><code>exec/sup_stage.c</code> → <code>sup_stage.so</code></td><td>runs inside the Sober supervisor: finds the guest among its traced children, opens dumpable, patches <code>lua_resume</code>, waits for the hook, restores</td></tr><tr><td><code>scratch/inject_targets</code></td><td><code>guest_base libc_base</code> in hex, written by <code>live_inject</code> (the sandbox denies <code>/proc/&lt;guest&gt;/maps</code> to the stage)</td></tr><tr><td><code>scratch/sup_stage.log</code></td><td>stage log</td></tr></tbody></table></div>
+</section>
+
+<section class="chapter" id="doc-capability-sandbox">
+  <p class="chapter-meta">05 &middot; Capability_sandbox.md</p>
+<h2 id="roblox-capability-sandbox-build-00ce2627">Roblox capability sandbox (build 00ce2627)</h2>
+<p>Findings from the Infinite Yield bring-up. This is the blocker that stops externally injected bytecode from touching Instances.</p>
+<h3 id="symptom">Symptom</h3>
+<p>A chunk can use <code>print</code>, tables, closures, metatables, <code>task.spawn</code> and <code>task.wait</code>. The first Instance access fails:</p>
+<pre><code>The current thread cannot read 'LocalPlayer' (lacking capability Players)</code></pre>
+<p>Or, for <code>game:GetService("Players")</code>, silently returns <code>nil</code>.</p>
+<h3 id="where-it-is-raised">Where it is raised</h3>
+<p><code>libroblox.so+0x33a3fa4</code> is the formatter:</p>
+<pre><code>The current thread cannot {} '{}' ({} {})        @ 0x4e6070</code></pre>
+<p>It maps a 64-bit mask to a capability name (0x33a3bd0) and never returns: it raises a Lua error. The format string receives (verb, instance name, "lacking capability", capability name).</p>
+<p>Capability bits (from the name table at 0x33a3bd0):</p>
+<div class="table-wrap"><table><thead><tr><th>bit</th><th>name</th><th>bit</th><th>name</th></tr></thead><tbody><tr><td>0x11</td><td>LoadString</td><td>0x1a</td><td>CSG</td></tr><tr><td>0x12</td><td>ScriptGlobals</td><td>0x1b</td><td>Chat</td></tr><tr><td>0x13</td><td>CreateInstances</td><td>0x1c</td><td>Animation</td></tr><tr><td>0x14</td><td>Basic</td><td>0x1d</td><td>AvatarAppearance</td></tr><tr><td>0x15</td><td>Audio</td><td>0x1f</td><td>Input</td></tr><tr><td>0x16</td><td>DataStore</td><td>0x20</td><td>RemoteEvent</td></tr><tr><td>0x17</td><td>Network</td><td>0x21</td><td>LegacySound</td></tr><tr><td>0x18</td><td>Physics</td><td><strong>0x22</strong></td><td><strong>Players</strong></td></tr><tr><td>0x19</td><td>UI</td><td>0x23</td><td>CapabilityControl</td></tr></tbody></table></div>
+<p><code>Players.LocalPlayer</code> needs bit <code>0x22</code> (<code>0x400000000</code>), which is exactly the mask the formatter reported.</p>
+<h3 id="gate-functions">Gate functions</h3>
+<ul><li><code>0x243019a(ctx, required_mask, flag)</code> — per-Instance gate. Reads the Instance's mask from <code>0x18(ctx)+0x190</code>, builds the message, and tail-jumps to the formatter at <code>0x243023b</code>. Called from ~37 sites, e.g. <code>0x2431a09</code> for <code>LocalPlayer</code> and <code>0x275732c</code> for <code>GetService</code>. Its error edges are at <code>+0x23c01b5</code> (<code>je</code> → skip 64-bit compare) and <code>+0x23c021c</code> (<code>jne</code> → error).</li><li><code>0x23c6206</code> — Luau VM value gate, reads <code>0x38(%r14)</code> where <code>r14</code> comes from the 4th argument. Raises for <code>read</code> on values.</li></ul>
+<p><code>game.Players</code> (property) and <code>Game.Players:GetChildren()</code> succeed after the <code>0x243019a</code> edges are patched; <code>:GetPlayers()</code>, <code>.LocalPlayer</code> and <code>CurrentCamera</code> still fail, i.e. at least one more gate is live.</p>
+<h3 id="thread-vm-fields">Thread / VM fields</h3>
+<p><code>lua_State</code> (size 0x88):</p>
+<div class="table-wrap"><table><thead><tr><th>field</th><th>offset</th></tr></thead><tbody><tr><td>tag / status</td><td>0x00</td></tr><tr><td>context pointer (heap)</td><td>0x18</td></tr><tr><td>caps-like 64-bit, copied by <code>luaE_newthread</code></td><td>0x38</td></tr><tr><td>gt</td><td>0x50</td></tr><tr><td>ci</td><td>0x58</td></tr><tr><td>stack_last</td><td>0x60</td></tr><tr><td>global</td><td>0x68</td></tr><tr><td>stack</td><td>0x70</td></tr><tr><td>base</td><td>0x78</td></tr><tr><td>top</td><td>0x80</td></tr></tbody></table></div>
+<p>Writing <code>0x38</code> (before and after <code>luau_load</code>) does <strong>not</strong> lift the gate, so the mask read by the gate is not that field.</p>
+<h3 id="text-sealing">Text sealing</h3>
+<p>Guest text pages are writable only during early load. <code>patch_load_guard</code> (16 MB bytecode limit) works because it runs while the image is still writable. After the client finishes loading, <code>mprotect</code> on the same segment returns <code>EPERM</code>, so on-demand patching of gate code does not work — the gate must be patched at load time or through a writable structure.</p>
+<p><code>scratch/gate_mode</code> still toggles the <code>0x243019a</code> edges, but only the value set at boot is effective (<code>set_gate(1)</code> is applied right after the profile load).</p>
+<h3 id="what-still-works">What still works</h3>
+<ul><li>Preload hook, profile by build id, AOB resolver.</li><li><code>lua_newthread</code> + <code>luau_load</code> + <code>lua_resume</code> on the client thread.</li><li>Writable env shim (<code>exec/shim.lua</code>): the client blocks <code>getfenv</code>/<code>setfenv</code> and <code>_G</code> is Roblox's shared table, so the shim copies every global it needs by name. <code>getgenv</code>, <code>getrenv</code>, <code>gethui</code> are provided.</li><li><code>task.spawn</code> / <code>task.wait</code> work; the scheduler resumes coroutines.</li><li>653 KB IY bytecode loads and executes to line 100.</li></ul>
+<h3 id="next-steps">Next steps</h3>
+<ol><li>Find the mask the gate actually reads (per-Proto capabilities, or the script context behind <code>lua_State+0x18</code>), and set it at load time.</li><li>Or inject through a path that inherits the client's own script capabilities: compile with the client's own compiler (<code>loadstring</code> is sandboxed and throws) or reuse an existing CoreScript closure.</li><li><code>game:GetService(name)</code> also needs a shim: it returns <code>nil</code> for services the gate denies, while <code>game[name]</code> resolves them.</li></ol>
+<hr>
+<h3 id="appendix-the-machinery-read-out-of-00ce2627-2026-11-28">Appendix — the machinery, read out of <code>00ce2627</code> (2026-11-28)</h3>
+<p>Offsets are <code>libroblox.so</code>-relative and match <code>exec/profiles/00ce2627….ini</code>. <code>file offset == vaddr</code> in LOAD0, so <code>/tmp/opencode/guest.so</code> needs no rebasing.</p>
+<h4 id="the-single-raise-helper-0x2255fee">The single raise helper — <code>0x2255fee</code></h4>
+<pre><code>0x2255fee(ctx, required_mask, cap_name, flag)
+    caps   = [ctx+0x28]                 ; cached mask
+    getter = [ctx+0x30]
+    if (getter) {                       ; one-shot lazy initialiser
+        caps = getter(caps, [ctx+0x18]);
+        [ctx+0x28] = caps; [ctx+0x30] = 0;
+    }
+    if ((required_mask &amp; ~caps) == 0) return;      ; ALLOW
+    &lt;format and tail-jump to 0x33a3fa4&gt;            ; raise</code></pre>
+<p>So the deny edge is the <code>jne</code> at <code>0x2256031</code>; NOPing it (<code>90 90</code>) always takes the epilogue at <code>0x2256033</code> — that is the patch the hook already ships.</p>
+<h4 id="the-lazy-getter-0x4500bfd">The lazy getter — <code>0x4500bfd</code></h4>
+<pre><code>0x4500bfd(cache, state)
+    if (!state) return cache;
+    m = [[state+0x48]+0x48]
+    p = f(state)                        ; 0x22d2e44, may return 0
+    if (p) m &amp;= [p]
+    return (cache | ~0xff) &amp; m          ; low 8 bits from the cache, rest from m</code></pre>
+<p>Measured live on a <code>lua_newthread</code> child: <code>[[child+0x48]+0x48] = 0x303fffffffffff0b</code>, which already contains bit 34 (<code>Players</code>). That is why granting it (<code>~0</code>) is not the thing that unblocks <code>LocalPlayer</code> — <code>0x2255fee</code> was never the failing edge for that property.</p>
+<h4 id="the-per-instance-gate-0x243019a">The per-Instance gate — <code>0x243019a</code></h4>
+<p>37 call sites, e.g. <code>0x242f9db</code>, <code>0x243048e</code>, <code>0x2433e15</code>, <code>0x2440191</code>. Callers only invoke it when</p>
+<pre><code>[ [L+0x18] + 0x190 ] != 0     ; byte test at the caller
+[ L + 0x93 ] != 0             ; byte test at the caller</code></pre>
+<p>Both were observed <code>0x00</code> on a fresh child thread except <code>+0x190</code>, which holds a pointer whose low byte is non-zero. Zeroing that byte and <code>L+0x93</code> made <strong>no difference</strong> — the property read still raised, so this path is not the one that reports <code>Players</code> either.</p>
+<h4 id="the-value-gate-0x23c6206">The value gate — <code>0x23c6206</code></h4>
+<pre><code>r12 = arg3 (held mask)     r14 = [arg4]
+allow  &lt;=&gt;  ([r14+0x38] &amp; ~arg3) == 0</code></pre>
+<p>Three call sites only (<code>0x23c5dcc</code>, <code>0x23c5e61</code>, <code>0x2502d86</code>); <code>arg3</code> is threaded down from the caller and is not reachable as a single writable field.</p>
+<h4 id="the-tls-accessor-0x2c09be0-key-1">The TLS accessor — <code>0x2c09be0(key, 1)</code></h4>
+<p>Returns the calling thread's security context (lazily constructed from the descriptor at <code>key</code>). Keys seen at capability sites:</p>
+<div class="table-wrap"><table><thead><tr><th>key</th><th>sites</th><th>used by</th></tr></thead><tbody><tr><td><code>0x713E8A8</code></td><td>338</td><td>property accessors (<code>0x242f995</code> → <code>0x242f9a1</code>)</td></tr><tr><td><code>0x7203480</code></td><td>23</td><td>the VM gates themselves (<code>0x23c6276</code>, <code>0x24316xx</code>)</td></tr><tr><td><code>0x712E660</code></td><td>1318</td><td>most common TLS slot in the image</td></tr></tbody></table></div>
+<p>The context is <strong>per thread</strong>, so writing it is safe, but each call site re-arms <code>[ctx+0x30]</code> with the getter immediately before the check, which recomputes <code>[ctx+0x28]</code> from the data above. No single data write survives that.</p>
+<h4 id="verdict-on-the-data-side-grant">Verdict on the data-side grant</h4>
+<p>Tried and measured, none sufficient on their own:</p>
+<ol><li><code>[ctx+0x28] = ~0</code>, <code>[ctx+0x30] = 0</code> — recomputed by the next call site.</li><li><code>[[L+0x48]+0x48] = ~0</code> (the VM cap set) — written and read back, no effect.</li><li><code>L+0x93 = 0</code> and <code>[[L+0x18]+0x190] = 0</code> — no effect.</li></ol>
+<p>What does work, and is now shipped: the resident text patch (<code>gate_mode = 2</code>, five sites, <code>GATE on raise=9090 vm=e9e9 inst=eb9090</code>) <strong>plus</strong> the <code>sendto</code> family repair in <code>HOW_IT_WORKS/<a href="#doc-network-death">Network_death.md</a></code>, which removes the reason a resident patch used to kill the session. With both, <code>Players.LocalPlayer</code>, <code>Players:GetPlayers()</code> (14 players) and <code>Workspace.CurrentCamera</code> all resolve and Infinite Yield loads with <code>status 0</code>.</p>
+<p>The remaining data-only route, if it is ever worth another pass: find where <code>arg3</code> of <code>0x23c6206</code> is produced. One call site passes <code>rdx = 0xffffffffffffffff</code>, so the value is a plain mask and there is a field behind the other two sites.</p>
+</section>
+
+<section class="chapter" id="doc-unc-level">
+  <p class="chapter-meta">06 &middot; UNC_level.md</p>
+<h2 id="unc-baseline-and-the-level-6-target">UNC baseline and the level-6 target</h2>
+<p>Measured 2026-11-29 on the Sober client joined to Arsenal (place 286090429), hook preloaded, <code>gate_mode = 2</code>.</p>
+<h3 id="what-level-means-here">What "level" means here</h3>
+<p>Two scales:</p>
+<ul><li><strong>Thread identity</strong> (the original meaning): Roblox's own docs define exploit levels as the identity a script runs at, "most exploits run their scripts in Level 6". This executor reports <code>getthreadidentity() == 8</code>, so identity is not a gap.</li><li><strong>UNC/sUNC coverage</strong> (what products advertise today): no official table exists; observed bands put a "level 6" product around 85-90% UNC (Lunar was announced as "level 6 with 86% UNC"), while 100% sUNC is the current top-end claim (Krnl, Rosemary, Pluto). This is the number that actually gates scripts.</li></ul>
+<p>Target for "at least level 6": UNC ≥ 85% <strong>and</strong> the meta/closure functions (<code>getrawmetatable</code>, <code>hookmetamethod</code>, <code>hookfunction</code>, <code>getconnections</code>, <code>getscriptbytecode</code>) present.</p>
+<h3 id="numbers">Numbers</h3>
+<p><code>UNCCheckEnv.lua</code> (unified-naming-convention/NamingStandard, 106 tests, 83 of which carry a callback and therefore count).</p>
+<div class="table-wrap"><table><thead><tr><th>run</th><th>after P1</th><th>after P2</th><th>after P3 (constants)</th></tr></thead><tbody><tr><td>stock script</td><td>39/83 = 47%</td><td>39/83 = 47%</td><td>39/83 = 47% (unchanged)</td></tr><tr><td>main-thread variant</td><td>53/82 = 65%</td><td>60/82 = 73%</td><td><strong>63/82 = 77%</strong></td></tr></tbody></table></div>
+<p>Stock did not move with P2/P3 because every new call (<code>mt</code>, upvalue access) is a bridge op, and the bridge only answers the thread the hook resumed. A hub that calls <code>getrawmetatable</code> inside <code>task.spawn</code> still gets the refusal. This is why PLAN item 11 (thread ownership) gates the headline number.</p>
+<p>The gap between the two is not API coverage, it is the bridge: an RPC op (<code>http</code>, <code>fs</code>, <code>hash</code>, <code>lz4</code>, <code>loadstring</code>, <code>compile</code>) can only yield from the thread the hook resumed. Every UNC test runs inside <code>task.spawn</code>, so from a spawned coroutine those ops answer <code>nil</code> and the test fails. PLAN item 2 (thread creation) is therefore the single largest structural item, worth more than the whole debug layer.</p>
+<p><code>setfpscap</code> passed in both runs where it completed (131fps @60, 270fps @0).</p>
+<h3 id="fail-classes-after-p1">Fail classes after P1</h3>
+<p>29 counted failures, grouped by what closes them:</p>
+<div class="table-wrap"><table><thead><tr><th>class</th><th>tests</th><th>needs</th></tr></thead><tbody><tr><td>place artifact: Arsenal's rig has no <code>Character.Animate</code></td><td>4</td><td>nothing in the executor; would pass on a normal place</td></tr><tr><td><code>CoreGui.RobloxGui</code> unreachable (CoreGui is the PlayerGui stand-in)</td><td>1</td><td>real CoreGui access (P2)</td></tr><tr><td><code>hookfunction</code> disabled by flag</td><td>1</td><td>finish the Proto-swap write without corrupting LCtx</td></tr><tr><td><code>debug.*</code> (constants, protos, stack, upvalues)</td><td>10</td><td>Closure/Proto walking (P3)</td></tr><tr><td>Instance metatable (<code>getrawmetatable</code>, <code>setrawmetatable</code>, <code>hookmetamethod</code>, <code>getnamecallmethod</code>, <code>setreadonly</code>)</td><td>5</td><td>the metatable/<code>LCtx</code> layer (P2)</td></tr><tr><td>instance cache (<code>cache.invalidate/replace</code>, <code>cloneref</code>, <code>compareinstances</code>)</td><td>3</td><td>engine-side reference clone (P2)</td></tr><tr><td>connections and hidden properties (<code>getconnections</code>, <code>gethiddenproperty</code>, <code>sethiddenproperty</code>, <code>isscriptable</code>, <code>setscriptable</code>, <code>getcallbackvalue</code>)</td><td>5</td><td>reflection + signal internals (P4)</td></tr></tbody></table></div>
+<h3 id="p1-changes-shipped">P1 changes shipped</h3>
+<ul><li><code>getscripts</code> / <code>getrunningscripts</code>: filter to <code>ModuleScript</code>/<code>LocalScript</code>. A plain <code>Script</code> in the tree made the check fail on the first element.</li><li><code>lz4decompress</code>: the shim sends <code>decompress:&lt;size&gt;</code>, the hook parsed <code>d:</code> and silently re-compressed, so the round trip returned garbage. Both spellings are accepted now.</li><li><code>hookfunction</code> probe closures: the one-upvalue probe and the 32-upvalue carrier were constant-folded by this compiler, so they owned zero upvalues and the C layout probe refused every hook. Both are built from runtime expressions now, and the carrier-slot check no longer requires empty slots. The write path itself works (<code>target()</code> → replacement, <code>ref()</code> → original) but left the guest's <code>LCtx</code> holding <code>0x6464646464646464</code> and the client died in the following job, so it is opt-in behind <code>scratch/hook_write</code> + <code>getgenv().__ollie_hook_write = true</code> until that corruption is found.</li></ul>
+<h3 id="notes-on-measurement">Notes on measurement</h3>
+<ul><li>The suite must run inline to measure API coverage, and the summary block has to sit after the tests: the stock file reports via <code>task.defer</code>, which reads <code>running == 0</code> before anything ran.</li><li>A corrupting <code>hookfunction</code> run poisons later tests in the same VM (the <code>lz4decompress</code> failure disappeared after the write path was disabled), so numbers taken from such a session are not trustworthy.</li><li>After roughly a dozen 866 KB fetches in one session the client answers <code>status 4: not enough memory</code> for every job, including the shim. Restart.</li></ul>
+<h3 id="p2-p3-pass-the-layouts-this-build-actually-uses">P2/P3 pass: the layouts this build actually uses</h3>
+<p>Everything below was read out of the live guest with the hook's <code>mem</code> op (<code>scratch/memapi</code>), not taken from the Luau snapshot in <code>/tmp/opencode/luau</code>, which does not describe the shipping structs.</p>
+<p>Objects are 8-byte aligned; the GC header is <code>marked @0x00, tt @0x01, memcat @0x02</code>. Tags match the TValue tags: string 5, table 6, function 7, userdata 8, upvalue 11.</p>
+<p>LuaTable (48 bytes):</p>
+<div class="table-wrap"><table><thead><tr><th>field</th><th>offset</th><th>evidence</th></tr></thead><tbody><tr><td>readonly</td><td>0x05</td><td><code>table.freeze</code> sets it; clearing it makes <code>t.x = 1</code> succeed. Byte 0x03 (0xff on freeze) also changes but clearing it does <strong>not</strong> lift the guard</td></tr><tr><td>lsizenode</td><td>0x04</td><td>1/4/8-key tables read 0/2/3</td></tr><tr><td>nodemask8</td><td>0x07</td><td>0/3/7</td></tr><tr><td>sizearray</td><td>0x08</td><td>int</td></tr><tr><td>metatable</td><td>0x10</td><td>equals <code>M.ptr(mt)</code> for <code>setmetatable({}, mt)</code></td></tr><tr><td>node</td><td>0x28</td><td>node array; key TValue at +0x10, <code>key.tt</code> bitfield at +0x1c (low 4 bits), value TValue at +0x00</td></tr></tbody></table></div>
+<p>Closure (Lua):</p>
+<div class="table-wrap"><table><thead><tr><th>field</th><th>offset</th><th>evidence</th></tr></thead><tbody><tr><td>nupvalues</td><td>0x04</td><td>0/1 for the probe closures</td></tr><tr><td>Proto</td><td>0x18</td><td>differs per closure, source name resolves through it</td></tr><tr><td>uprefs</td><td>0x20</td><td>TValue[i], 16 bytes each</td></tr><tr><td>isC</td><td>0x06</td><td>0 for Lua closures, 1 for <code>print</code></td></tr></tbody></table></div>
+<p>TValue is 16 bytes: value @0x00, extra @0x08, tag @0x0c. TString: len @0x14 (int), data @0x18. Open upvalues are tagged <code>LUA_TUPVAL</code> (11) with <code>value.gc = UpVal*</code>; <code>UpVal.v</code> is at +0x08, <code>UpVal.u</code> (the closed value) at +0x10, and <code>upisopen</code> is <code>v != &amp;u</code>.</p>
+<h3 id="p2-p3-delivered">P2/P3 delivered</h3>
+<p>Fully passing now (7 tests that failed before):</p>
+<pre><code>getrawmetatable   returns the real metatable through the __metatable lock
+setrawmetatable   swaps it (returns the object, per the convention)
+hookmetamethod    finds the node by key, installs the replacement, returns the
+                  original TValue — the UNC test's ref() calls the old function
+setreadonly       clears byte 0x05, so a frozen table is writable again
+debug.getupvalue  resolves open (UpVal) and closed upvalues
+debug.getupvalues walks the closure's uprefs
+debug.setupvalue  writes through the same indirection</code></pre>
+<p>Hook side lives in <code>exec_hook.cpp</code> op <code>mt</code>; the Lua surface in <code>exec/shim.lua</code> (<code>SHIM_REV</code> 34). <code>getnamecallmethod</code> is still fake: it needs the calling thread's <code>namecall</code> string, which is a <code>lua_State</code> field this build does not expose yet.</p>
+<h3 id="constants-p3-added-2026-11-29">Constants (P3, added 2026-11-29)</h3>
+<p>Proto layout read from live memory: constants array at <strong>+0x70</strong>, length at <strong>+0xb8</strong>, source string at <strong>+0x40</strong>, code at <strong>+0x08</strong>. <code>debug.getconstant</code>, <code>debug.getconstants</code> and <code>debug.setconstant</code> pass. This build keeps closure and proto references inside that array, so the shim filters anything that is not a string/number/boolean to nil, which is exactly what the convention's callers expect (constant slot 2 reads as nil, slot 3 is the next literal).</p>
+<p><code>debug.getstack</code> / <code>debug.setstack</code> were implemented and then <strong>removed</strong>: the CallInfo array is contiguous (<code>base_ci</code>/<code>end_ci</code>, element size derived as 48 bytes), the register file was located correctly, but the frame search upward through the yield path faulted the client (<code>FAULT sig=11 ... guest+0x12579ffce</code> on arrival). They now refuse. <code>getproto</code>/<code>getprotos</code> need closure creation, which the hook cannot do yet.</p>
+<h3 id="still-open-after-p2-p3">Still open after P2/P3</h3>
+<div class="table-wrap"><table><thead><tr><th>tests</th><th>item</th></tr></thead><tbody><tr><td>2</td><td><code>getproto</code>/<code>getprotos</code> — needs a Closure built around a Proto inside the engine</td></tr><tr><td>2</td><td><code>getstack</code>/<code>setstack</code> — CallInfo walk faulted; needs the suspended-frame layout</td></tr><tr><td>5</td><td><code>getconnections</code>, <code>gethiddenproperty</code>, <code>sethiddenproperty</code>, <code>isscriptable</code>/<code>setscriptable</code>, <code>getcallbackvalue</code></td></tr><tr><td>3</td><td><code>cloneref</code>/<code>compareinstances</code>/<code>cache.*</code> — needs an engine-side reference clone</td></tr><tr><td>4</td><td>place artifact: Arsenal's rig has no <code>Character.Animate</code></td></tr><tr><td>1</td><td><code>getscriptclosure</code> needs a real <code>CoreGui.RobloxGui</code></td></tr><tr><td>1</td><td><code>hookfunction</code> still opt-in (the write path corrupts <code>LCtx</code>)</td></tr><tr><td>1</td><td><code>getnamecallmethod</code></td></tr></tbody></table></div>
+<h3 id="p4-investigation-2026-11-29-negative-result-nothing-shipped">P4 investigation (2026-11-29): negative result, nothing shipped</h3>
+<p><code>getconnections</code>, <code>gethiddenproperty</code>/<code>sethiddenproperty</code>, <code>isscriptable</code>/<code>setscriptable</code> and <code>getcallbackvalue</code> all sit behind engine internals, not Lua-visible state. Two probes were run with the <code>mem</code> op before writing any executor code, and both came back empty, which is why P4 has no partial implementation:</p>
+<p><strong>Signal connections.</strong> <code>Instance.new("BindableEvent").Event:Connect(fn)</code>, then <code>M.ptr(signal)</code> (userdata, tag 8) and a search for the Lua closure pointer at <code>0x00-0x60</code> of the userdata and one level into each pointer field (0x100-0x200 window):</p>
+<pre><code>D sig 0x7f099dd6a280 thread 0x7f099f3e9e00 fn 0x7f09a2b47f80
+D direct fn no
+D direct co no
+D field 0x28 0x00007f09a2b47f01 fn@167   &lt;- string page, false positive</code></pre>
+<p>The callback is not stored as a raw Lua closure next to the signal; the connection list holds it behind a C++ <code>LuaConnection</code> wrapper (thread + registry reference). Finding it needs the <code>RBX::Signals::Signal</code> layout, which is not mapped yet.</p>
+<p><strong>Callback properties.</strong> <code>BindableFunction.OnInvoke = fn</code>, same search over the instance userdata and one level in:</p>
+<pre><code>E bf 0x7f099f720220 needle 0006729f097f0000
+E direct no</code></pre>
+<p>Also empty: the callback lives inside the bound-function object, not as a TValue we can match.</p>
+<p><strong>Hidden properties.</strong> <code>Fire.size_xml</code>, <code>BasePart.Transparency</code> scriptability and friends come from the Reflection property descriptor table (<code>Reflection::PropertyDescriptor</code>), keyed by class. Nothing in the Lua-visible Instance surface reaches it, so <code>gethiddenproperty</code>/<code>setscriptable</code> need that table resolved by AOB before they can be written.</p>
+<p>Next pass needs, in order:</p>
+<ol><li>AOB for the class descriptor / property descriptor registry, then walk from the Instance's C++ object to the descriptor by name.</li><li>The <code>Signals::Signal</code> connection list layout (thread pointer + callback reference), validated by connecting a known function and reading it back.</li><li>Then <code>getconnections</code> (Fire/Defer/Disable/Enable built on the thread), and <code>getcallbackvalue</code> on the bound-function object.</li></ol>
+<p>Until then these stay as the current refusals/no-ops rather than a memory walk that can fault the client.</p>
+<h3 id="p5-thread-ownership-prototypes-hookfunction-2026-11-29">P5: thread ownership + prototypes + hookfunction (2026-11-29)</h3>
+<p>Numbers after P5, same client/place/<code>gate_mode = 2</code>:</p>
+<div class="table-wrap"><table><thead><tr><th>run</th><th>before P5</th><th>after P5</th></tr></thead><tbody><tr><td>stock script</td><td>39/83 = 47%</td><td><strong>68/83 = 82%</strong></td></tr><tr><td>main-thread variant</td><td>63/82 = 77%</td><td><strong>67/82 = 82%</strong></td></tr></tbody></table></div>
+<p>Stock and inline now agree: the 14-test gap P2 closed on paper is actually closed at runtime.</p>
+<h4 id="1-thread-ownership-luaresume-detour-the-headline-item">1. Thread ownership — <code>lua_resume</code> detour (the headline item)</h4>
+<p><code>lua_resume</code> is the funnel every coroutine resume passes through, ours and the client scheduler's alike. The entry is patched once at boot with a 16-byte indirect jump (<code>FF 25</code>), stealing exactly the prologue up to the <code>rel32 call</code>:</p>
+<pre><code>55 | 48 89 E5 | 41 57 | 41 56 | 53 | 50 | 41 89 D6 | 48 89 FB   (16 bytes)</code></pre>
+<p><code>on_resume()</code> calls the original; when the resume comes back <code>LUA_YIELD</code> and the yield is marked as ours, it runs <code>rpc_dispatch</code> and resumes the same thread with the reply — the same protocol <code>resume_with_bridge</code> uses for the hook's own thread, only at the scheduler's call site. A resume that yields anything else is returned untouched, so <code>task.wait</code>/<code>:Wait()</code> keep working.</p>
+<p>The page swap is installed with a new helper, <code>install_jump()</code>: the memfd page copy already contains the patch <em>before</em> it is mapped executable, so no thread can execute a half-written prologue on a hot entry.</p>
+<p><strong>Yield marker.</strong> The shim now appends a fourth value, <code>"ollie.bridge"</code>, to every bridge yield (pack/unpack, because <code>f(a, ..., b)</code> puts the fixed arguments first this build). <code>on_resume</code> requires it at <code>L-&gt;top-16</code> — the last value, since op arity varies — so a yield the game itself produces is never eaten.</p>
+<p>Verified: <code>writefile</code>/<code>readfile</code>, <code>crypt.hash</code>, <code>lz4compress</code>, <code>request</code>, <code>getrawmetatable</code>, <code>debug.*</code> and <code>loadstring</code> all work inside <code>task.spawn</code>. Client alive through repeated full stock UNC runs.</p>
+<h4 id="2-debug-getproto-debug-getprotos">2. <code>debug.getproto</code> / <code>debug.getprotos</code></h4>
+<p>Proto layout added to the table below. A nested Proto is only used when the parent's nested-Proto table validates: <strong><code>p</code> array at +0x10, <code>sizep</code> at +0xb4</strong>, and every entry must share the parent's <code>source</code> TString. The closure is built around a carrier compiled with 32 spare upvalue slots; the parent's uprefs are copied raw (tag 11 entries stay alive through the tag), the carrier's Proto is retargeted, and the frame size is checked against the nested Proto's before anything is written. <code>debug.getproto(f, i, true)</code> returns <code>{closure}</code>, <code>debug.getproto(f, i)</code> the closure itself (the convention's callers call it).</p>
+<p>A brute-force scan for the array was tried first and crashed the client; the measured offsets with source validation are stable across runs.</p>
+<h4 id="3-hookfunction-unlocked">3. <code>hookfunction</code> unlocked</h4>
+<p>The Proto swap was already correct; the corruption came from the closure's <strong>cached frame size</strong>. The closure keeps one byte at <strong>+0x03</strong> whose value equals the Proto's <strong>maxstacksize at +0x03</strong>; after retargeting the closure at the stub's Proto its cached size must become the stub's, or the stub's frame runs past <code>ci-&gt;top</code> and the next job dies. <code>probe_layout</code> now finds that pair by requiring <code>closure[co] == proto[po]</code> on all three probe closures, and <code>do_hook</code> writes the stub's size into the target (and the original's into the carrier). Verified: <code>test()</code> -&gt; replacement, <code>ref()</code> -&gt; original, <code>clonefunction</code> intact, 200-hook stress loop, and a full UNC run, with the opt-in flag removed.</p>
+<h4 id="4-getnamecallmethod">4. <code>getnamecallmethod</code></h4>
+<p>The real <code>Instance</code> metatable has exactly four keys on this build (<code>__tostring</code>, <code>__type</code>, <code>__index</code>, <code>__newindex</code>) — <strong>there is no <code>__namecall</code> entry</strong>: namecall is native. <code>game</code> in the shim is a table, so the method name is available as the <code>__index</code> key: <code>hookmetamethod(game, "__namecall", fn)</code> installs an index layer that records the key, calls <code>fn</code> with the <code>(self, ...)</code> namecall convention, and returns a reference that performs the lookup and calls the method. <code>getnamecallmethod()</code> returns the recorded key while the wrapper runs.</p>
+<h4 id="5-userdata-metatables">5. Userdata metatables</h4>
+<p><code>mt.get</code> / <code>mt.hookmm</code> accept a userdata: a candidate pointer in the object header is accepted <strong>only when it validates as a LuaTable</strong> (sized node array, readable node slot, sane <code>readonly</code> byte), and a miss returns nil instead of handing the VM a bogus table (which faulted inside the VM's own lookup). <code>mt.delmm</code> stores nil into a metamethod slot.</p>
+<h4 id="layouts-added-read-from-live-memory">Layouts added (read from live memory)</h4>
+<div class="table-wrap"><table><thead><tr><th>object</th><th>field</th><th>offset</th><th>evidence</th></tr></thead><tbody><tr><td>Closure</td><td>stacksize (cached frame size)</td><td>0x03</td><td>equals Proto +0x03 for the same closure; validated across three probe closures</td></tr><tr><td>Proto</td><td>nested-Proto array (<code>Proto**</code>)</td><td>0x10</td><td>two entries, each sharing the parent's <code>source</code></td></tr><tr><td>Proto</td><td><code>sizep</code></td><td>0xb4</td><td>2 for a two-proto parent, 0 for a leaf</td></tr><tr><td>Proto</td><td>maxstacksize</td><td>0x03</td><td>matches the closure's cached size</td></tr><tr><td>Udata</td><td>payload length</td><td>0x04</td><td>0x10 for an Instance, 0x28 for a signal</td></tr><tr><td>Udata</td><td>payload</td><td>0x10</td><td><code>shared_ptr</code>-shaped for Instances</td></tr><tr><td>CallInfo</td><td>previous</td><td>48-byte stride from <code>L-&gt;ci</code></td><td>contiguous array, <code>base_ci..end_ci</code> = 15 entries</td></tr><tr><td>CallInfo</td><td>func / base / top</td><td>0x08 / 0x10 / 0x18</td><td>base = func + 16; register i at base + i*16</td></tr></tbody></table></div>
+<h4 id="still-refusing-and-why">Still refusing, and why</h4>
+<div class="table-wrap"><table><thead><tr><th>tests</th><th>item</th><th>blocker</th></tr></thead><tbody><tr><td>2</td><td><code>debug.getstack</code> / <code>setstack</code></td><td>The suite is compiled at O1; <code>local _ = "a" .. "b"</code> is folded away, so the caller's register file never holds <code>"ab"</code>. At O0 both pass, but O0 changes the constant ordering that <code>debug.getconstant(s)</code> asserts (net -1), so the optimizer stays on and both refuse.</td></tr><tr><td>3</td><td><code>cloneref</code> / <code>compareinstances</code> / <code>cache.invalidate</code></td><td>A second wrapper for one Instance needs a fresh Udata allocated inside the engine (<code>lua_newuserdata</code> / the instance push helper) — not resolved yet. A Lua proxy is rejected by engine calls.</td></tr><tr><td>1</td><td><code>getconnections</code></td><td>The signal userdata's class metatable is <strong>not</strong> in the Udata header (<code>getrawmetatable(signal)</code> -&gt; nil); the engine keeps it in its own registry, so the <code>__index</code> layer cannot be installed from the header alone.</td></tr><tr><td>5</td><td><code>gethiddenproperty</code> / <code>sethiddenproperty</code> / <code>setscriptable</code> / <code>getcallbackvalue</code> / <code>isscriptable</code></td><td>Reflection property descriptors + bound-function internals (P4), unchanged.</td></tr><tr><td>5</td><td><code>loadstring</code>, <code>getscriptbytecode</code>, <code>getscripthash</code>, <code>getsenv</code>, <code>getscriptclosure</code></td><td>Place artifact (Arsenal's rig has no <code>Character.Animate</code>) and the <code>CoreGui</code> stand-in.</td></tr></tbody></table></div>
+</section>
+
+<section class="chapter" id="doc-rendering">
+  <p class="chapter-meta">07 &middot; Rendering.md</p>
+<h2 id="rendering-overlays-esp-aimbot">Rendering, overlays, ESP, aimbot</h2>
+<h3 id="what-executors-actually-use">What executors actually use</h3>
+<p>Researched, because the answer decides where we spend time:</p>
+<div class="table-wrap"><table><thead><tr><th>Platform</th><th>Overlay</th></tr></thead><tbody><tr><td>Windows executors</td><td>Dear ImGui drawn from an <code>IDXGISwapChain::Present</code> hook. <code>Drawing.new("Square")</code> is a thin Lua object model over an ImGui draw list.</td></tr><tr><td>Android mod menus</td><td>Dear ImGui with <code>imgui_impl_opengl3</code>, hooked at <strong><code>eglSwapBuffers</code></strong>; input hooked in <code>libinput.so</code>.</td></tr><tr><td>Roblox externals</td><td>Separate overlay window (DComp), memory-read from another process — "stream proof", Windows-shaped.</td></tr><tr><td>Luau-only (<code>imgui-roblox</code>, 2026)</td><td>Real ImGui compiled to Luau, three backends including <strong>"Cesium"</strong>: plain <code>Frame</code>/<code>TextLabel</code> instances in a <code>ScreenGui</code>.</td></tr></tbody></table></div>
+<p>Two things worth keeping: ESP needs no <code>Drawing</code> at all (<code>Camera:WorldToViewportPoint</code> does the projection; <code>Highlight</code>/<code>BoxHandleAdornment</code> are world-space), and <code>Drawing.new</code> inside a render loop is the classic client-killer — objects belong to the renderer, not to Luau.</p>
+<h3 id="what-this-client-is">What this client is</h3>
+<p>Checked, not assumed. <code>libroblox.so</code> needs <code>libEGL.so</code> and <code>libGLESv2.so</code>, and imports <code>eglSwapBuffers</code> once. At runtime inside the sandbox the process maps the host <code>libEGL</code>, <code>libGLESv2</code>, <code>libvulkan_lvp</code>, <code>libvulkan_radeon</code> and <code>libvulkan.so.1</code>, so Sober's Android EGL/GLES is a shim over host Mesa, with Vulkan available under it.</p>
+<p>Also already available and proven: <code>gethui()</code> (PlayerGui), <code>Instance.new</code>, <code>Camera.CFrame</code> writes, <code>RunService.RenderStepped</code>, <code>Camera:WorldToViewportPoint</code>.</p>
+<p>Wayland rules out the external-overlay route: no layer-shell, no global always-on-top for a normal client over a fullscreen game. In-process only.</p>
+<h3 id="shipped-drawing-tier-1">Shipped: <code>Drawing</code>, tier 1</h3>
+<p><code>exec/shim.lua</code> exposes the surface every ESP calls, drawn as Roblox UI in <code>gethui()</code> — the Cesium approach, no graphics code in the hook.</p>
+<ul><li><code>Drawing.new(kind)</code>, <code>Drawing.Fonts</code> (<code>UI/System/Plex/Monospace</code>)</li><li>shared: <code>Visible</code>, <code>ZIndex</code>, <code>Transparency</code> (alpha, 1 = opaque), <code>Color</code>, <code>Remove()</code>, <code>__OBJECT_EXISTS</code></li><li><code>Line</code> (<code>From</code>/<code>To</code>/<code>Thickness</code>), <code>Square</code> (<code>Position</code>/<code>Size</code>/<code>Thickness</code>/<code>Filled</code>), <code>Circle</code> (<code>Position</code>/<code>Radius</code>/<code>Thickness</code>/<code>Filled</code>), <code>Text</code> (<code>Text</code>/<code>Size</code>/<code>Center</code>/<code>Outline</code>/<code>OutlineColor</code>/<code>Font</code>/<code>TextBounds</code>), <code>Image</code> (<code>Data</code>), <code>Triangle</code>/<code>Quad</code> (edge outline)</li><li><code>isrenderobj</code>, <code>getrenderproperty</code>, <code>setrenderproperty</code>, <code>cleardrawcache</code></li></ul>
+<p>Implementation: lines are rotated Frames, filled squares/circles are Frames with <code>UICorner</code>, unfilled squares are four edge Frames, circles use <code>UIStroke</code>, text is a <code>TextLabel</code> with <code>TextStrokeTransparency</code> for the outline. Objects are renderer-owned and persist until <code>:Remove()</code>.</p>
+<p>Known limits, deliberate:</p>
+<ul><li><code>Triangle</code>/<code>Quad</code> are <strong>outline only</strong> — arbitrary filled polygons need real vertex geometry, which tier 2 gives.</li><li>A few hundred objects is fine; thousands are not. Roblox UI is the cost.</li></ul>
+<p>Verified live: 8 child instances created (square + 4 edges + text + circle + line), <code>isrenderobj</code> true, <code>getrenderproperty</code> correct, <code>cleardrawcache()</code> drops them to 0 and flips <code>__OBJECT_EXISTS</code> false.</p>
+<h3 id="verified-esp-and-aimbot">Verified ESP and aimbot</h3>
+<p>One chunk, <code>RenderStepped</code> loop, one object per target created once:</p>
+<pre><code>ESP targets 11
+ESP frames drawn 2844          (~3 s of frames, 11 targets)
+AIM affzaar1254 dist=140.4 turn=0.702
+ESP cleaned true</code></pre>
+<p>ESP = <code>WorldToViewportPoint</code> → box <code>Position</code>/<code>Size</code> from distance, name text with distance, hidden when off-screen. Aimbot = pick the closest on-screen head, <code>Camera.CFrame = CFrame.lookAt(cam.Position, head.Position)</code>. No input injection involved, so nothing to fix on Wayland.</p>
+<h3 id="next-tier-2-native-overlay">Next: tier 2, native overlay</h3>
+<p>Step 0 was built and run: the hook exports <code>eglSwapBuffers</code> and logs frames. It <strong>never fired</strong> — Sober's Android EGL resolves the host entry behind its own shim, so the export is bypassed. The remaining route is the one Android mod menus use anyway: inline-detour the real present function inside the guest's own mount namespace (<code>dlopen("libEGL.so.1")</code> from the hook, or <code>vkQueuePresentKHR</code> if the renderer picks Vulkan), exactly like the <code>luau_execute</code>/<code>luau_load</code> detours.</p>
+<p>That is still <strong>not a guest text edit</strong> — it patches <code>libEGL</code>/<code>libvulkan</code>, not <code>libroblox</code>, so the EAFNOSUPPORT kill switch stays asleep.</p>
+<p>What tier 2 buys: one solid-colour shader plus a growing vertex buffer for lines/quads/triangles/circles, a baked 8x10 ASCII atlas for text, same Lua <code>Drawing</code> API backed by the bridge instead of Frames. Stream-proof, no instance tree, per-frame cost in native code.</p>
+</section>
+
+<section class="chapter" id="doc-network-death">
+  <p class="chapter-meta">08 &middot; Network_death.md</p>
+<h2 id="the-eafnosupport-kill-switch-cause-evidence-fix">The EAFNOSUPPORT kill switch — cause, evidence, fix</h2>
+<p>Build <code>00ce2627eafafafe6257fdf5a544879fa2da7424</code> (client 2.748.1527), Sober 1.8.0, Flatpak, x86-64, unprivileged.</p>
+<h3 id="symptom">Symptom</h3>
+<p>Modify one byte anywhere in the guest image (even a <code>0x00</code> in a 128-byte padding run) and ~25-35 s later every UDP send in the process fails:</p>
+<pre><code>sendto failed with code -1 for char 1 and length 161.errno Address family not supported by protocol</code></pre>
+<p>…thousands of times a minute, until the join times out and the client writes <code>Sending disconnect with reason: 277</code>.</p>
+<p>Restoring the byte stops it. Re-applying it at t=45 s restarts it. A 200 ms or 2000 ms window never gets caught, a permanent edit always does.</p>
+<h3 id="it-is-not-raknet-and-it-is-not-the-game-s-code-path">It is not RakNet, and it is not the game's code path</h3>
+<p>The same instant the UDP storm starts, the HTTP layer dies too:</p>
+<pre><code>[DFLog::HttpTraceError] CURLINFO_OS_ERRNO: 97 Address family not supported by protocol
+[DFLog::HttpTraceError] CURLOPT_ERRORBUFFER: Failed to connect to apis.roblox.com
+                       port 443 after 0 ms: Error</code></pre>
+<p><code>after 0 ms</code>, zero retries — <code>socket()</code> or <code>connect()</code> fails before a packet exists. libcurl is host code. So this is <strong>process-wide</strong>: from that moment on every <code>sockaddr</code> this process builds carries <code>sa_family = 3</code> (AF_AX25) instead of <code>AF_INET</code>.</p>
+<p>The bytes are really there; it is not a display artefact:</p>
+<div class="table-wrap"><table><thead><tr><th>path</th><th>bytes</th><th>result</th></tr></thead><tbody><tr><td>healthy</td><td><code>0200 d43d 80745621</code></td><td><code>r=1160</code></td></tr><tr><td>failing</td><td><code>0300 d43d 80745621</code></td><td><code>errno 97</code></td></tr></tbody></table></div>
+<p>Same peer (<code>128.116.86.33:15828</code>), same length, only the family byte differs.</p>
+<h3 id="where-it-is-consumed">Where it is consumed</h3>
+<ul><li><code>0x42f4a4e</code> is RakNet's <code>SocketLayer::SendTo</code>. It does <strong>not</strong> invent the family - it reads it: <code>cmp word ptr [r12], 2</code> → <code>alen = 0x10</code>, else <code>alen = 0x1c</code>.</li><li>The log line above is printed from <code>0x42f4c19</code> inside that function (<code>[DFLog::NetworkSocketSendError]</code> @ <code>0x40078d</code>, printf variant @ <code>0x57c94b</code>).</li><li>The address comes from the transport object: <code>0x2abd0b0</code> does <code>sendto(fd=[this+0x38], …, addr=0x27d7050(sock), alen=0x27d7070(sock))</code> when <code>[sock+0xe0] == 0</code> (unconnected UDP).</li><li><code>sigaction@plt</code> = <code>0x6ac02a0</code>, <code>sendto@plt</code> = <code>0x6ac0350</code>.</li></ul>
+<p>So the corruption happens <strong>upstream of the syscall</strong>, in whatever builds the <code>SystemAddress</code> / <code>sockaddr_in</code>. Which write produces <code>3</code> is still unnamed; the instrumentation for that is in the hook (see below).</p>
+<h3 id="the-fix-shipped-verified">The fix (shipped, verified)</h3>
+<p><code>exec/exec_hook.cpp</code> now interposes <code>sendto</code>, <code>sendmsg</code> and <code>connect</code> and repairs the family in-process, on a copy:</p>
+<pre><code class="language-c">if (a[0] == 3 &amp;&amp; a[1] == 0) {        /* family 3, not AF_INET */
+    memcpy(&amp;fix, addr, alen);        /* caller's buffer untouched */
+    ((unsigned char*)&amp;fix)[0] = 2;
+    addr = (const struct sockaddr*)&amp;fix;
+}</code></pre>
+<p>No root, no BPF, no kernel object. (<code>tools/netfix</code> does the same thing from a kprobe and needs <code>CAP_BPF</code>; that is no longer required.)</p>
+<h4 id="verified">Verified</h4>
+<ul><li>Control: hook loaded, <strong>zero</strong> text edits, 3+ min in game → 0 <code>sendto failed</code>.</li><li><code>hook_mode = 8202</code> (bit 13): the hook writes <code>0xcc</code> over a zero in a padding run at <code>guest+0x1948f9</code> and leaves it. The kill switch fires as usual.</li><li>With the repair: <strong>10,001</strong> family-3 sends repaired, <strong>0</strong> <code>sendto failed</code> in the client log, <strong>no</strong> <code>Sending disconnect with reason: 277</code>, client alive past 100 s with the page still modified.</li><li>Hook log shows <code>FIX sendto n=…</code> (first 8, then every 5000) with the caller.</li></ul>
+<p>That is the whole difference between a 68-second session and a live one.</p>
+<h3 id="diagnostic-hooks-left-in-place">Diagnostic hooks left in place</h3>
+<ul><li><code>ST new site=guest+0x… fam=… alen=… fd=… r=… errno=… bytes=…</code> first sighting of every (return address, family) pair carrying an address.</li><li><code>S1 n=… tid=… sockfam=… peerfam=… alen=… ra=… bytes=…</code> + <code>S1 bt …</code> first 12 failures, with a guest backtrace (only when the repair is disabled).</li><li><code>ST bad=N</code> heartbeat every 2000 failures.</li><li><code>FIX &lt;call&gt; n=… ra=… guest+0x… tid=…</code> repairs.</li></ul>
+<p>To let a failure through and capture the caller, gate the repair on a scratch file (e.g. <code>repair_off</code>) and run with <code>hook_mode = 8202</code>.</p>
+<h3 id="correction-to-tools-netfix-readme-md">Correction to <code>tools/netfix/README.md</code></h3>
+<p>That note says the family is corrupted "after a game has been connected for a few minutes" and that it is Sober issue #794, independent of the executor. The control run above (hook loaded, clean image, 3+ minutes) had zero failures, and editing a single padding byte reproduces the storm deterministically. Both statements can be true only if #794 is a different, slower path; the content-correlated one is the one that costs sessions here.</p>
+<h3 id="bind-needs-the-same-repair">bind() needs the same repair</h3>
+<p><code>sendto</code>, <code>sendmsg</code> and <code>connect</code> were interposed; <code>bind</code> was not. The player client rebuilds its UDP endpoint after a place load and calls</p>
+<pre><code>bind(sock, inaddr_any:0)   -&gt;  errno 97 (EAFNOSUPPORT)</code></pre>
+<p>with the same corrupted <code>sa_family = 3</code>. The join then aborts with <code>Failed to start network client CreatePlayer</code> and the session dies with reason 278 before it can reconnect — a client that has loaded any chunk could not rejoin. <code>bind</code> is now interposed with the same <code>repair_family()</code> and listed in <code>exec_hook.map</code>, so every new socket binds as AF_INET.</p>
+<h3 id="what-this-means-for-the-executor">What this means for the executor</h3>
+<p>Any resident text edit — the capability bypass, for instance — used to be self-defeating: the edit triggers the kill switch and the session dies in ~68 s. With the family repaired the edit is free, and <code>gate_mode = 2</code> (resident) runs a full session with <code>Players.LocalPlayer</code>, <code>Players:GetPlayers()</code> and <code>Workspace.CurrentCamera</code> resolving.</p>
+</section>
+
+  <footer>
+    <p><a href="../write-ups.html">All write-ups</a> &middot; <a href="https://github.com/jenshinaebal-creator">GitHub</a></p>
+  </footer>
+
+</main>
+</body>
+</html>
