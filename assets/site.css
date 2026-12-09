@@ -111,6 +111,8 @@ code {
 
 .project:hover { border-color: #bbbbbb; }
 
+.project + .project { margin-top: 12px; }
+
 .project h3 {
   font-size: 17px;
   font-weight: 600;
