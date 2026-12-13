@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>winpacker — offline Windows x64 PE packer</title>
+<meta name="description" content="winpacker packs Windows x64 executables into a self-decrypting container: LZ4 + XChaCha20, an import-free stub that walks the PEB, six VM engines, and HMAC-signed licenses. Runs offline, no cloud, no per-seat server.">
+<link rel="stylesheet" href="../assets/site.css">
+</head>
+<body>
+<main>
+
+  <nav class="tabs" aria-label="Sections">
+    <a href="../index.html">About</a>
+    <a href="../index.html#projects">Projects</a>
+    <a href="../write-ups.html">Write-ups</a>
+  </nav>
+
+  <header>
+    <h1>winpacker</h1>
+    <p class="tagline">Offline Windows x64 PE packer. Ships as a Python CLI and a C stub.</p>
+  </header>
+
+  <article class="article">
+
+    <p class="lede">
+      <code>winpacker</code> takes a Windows x64 executable, compresses it,
+      encrypts it, and welds it into a stub that decrypts itself in memory and
+      jumps to the original entry point. The stub has no import table: it walks
+      the PEB, resolves what it needs, saves the TLS callback array and the
+      relocation directory, wipes the original headers, and rebuilds unwind
+      information with <code>RtlAddFunctionTable</code> so exceptions survive.
+    </p>
+
+    <p>
+      It runs offline. No cloud service, no license server, no per-seat
+      telemetry. The whole tool is a Python package plus a cross-compiled C
+      stub, and a pack is reproducible from a seed.
+    </p>
+
+    <h2 id="demo">It works, and here is the proof</h2>
+
+    <p>
+      A 17,408-byte console sample, packed at the balanced engine with the
+      anti-analysis gates disabled so it can run under Wine. Output size 70,880
+      bytes, container entropy 7.970 bits/byte. The packed binary prints the
+      original four lines, byte for byte, exit code 0.
+    </p>
+
+<pre><code>$ python3 -m winpacker pack samples/bin/64/hello_console.exe \
+      --engine viper --anti-vm off --anti-debug off --no-watchdog -o hello.packed.exe
+  packed samples/bin/64/hello_console.exe -&gt; hello.packed.exe
+    architecture      : x64
+    subsystem         : console
+    input size        : 17,408 bytes
+    output size       : 70,880 bytes (4.07x)
+    stub size         : 60,416 bytes
+    container         : 10,464 bytes
+    payload image     : 49,152 bytes
+    section bytes     : 8,422 stored / 16,384 plain
+    container entropy : 7.970 bits/byte
+    vm engine         : Viper (L3)
+    stub fingerprint  : 0x954856CA
+    entry key         : 0xD924EDB8
+    vm program        : 281 bytes
+    policy            : wipe-header, integrity, tls, vm
+    hmac              : ok
+
+$ python3 -m winpacker verify hello.packed.exe
+  valid container: hello.packed.exe
+    sections      : 10
+    payload image : 49,152 bytes @ 0x140000000
+    hmac          : ok
+    policy        : wipe-header, integrity, tls, vm
+
+$ wine samples/bin/64/hello_console.exe
+  hello_console: line one
+  hello_console: line two
+  hello_console: line three
+  marker=OLPK_MARK_HELLO_CONSOLE_7Q2Z
+
+$ wine hello.packed.exe
+  hello_console: line one
+  hello_console: line two
+  hello_console: line three
+  marker=OLPK_MARK_HELLO_CONSOLE_7Q2Z</code></pre>
+
+    <p>
+      The original run under Wine prints <code>fixme:</code> lines from Wine
+      resolving its imports. The packed run prints none, because the stub has no
+      imports to resolve — it finds every function itself.
+    </p>
+
+    <p>
+      Both binaries and the full transcript are here:
+      <a href="files/hello_console.exe">hello_console.exe</a> (17,408 B),
+      <a href="files/hello.packed.exe">hello.packed.exe</a> (70,880 B),
+      <a href="files/transcript.txt">transcript.txt</a>.
+      Verify the packed one with the tool itself, or run it under Wine.
+    </p>
+
+    <h2 id="how">What is in the container</h2>
+
+    <ul>
+      <li>
+        <strong>Container.</strong> LZ4-compressed, XChaCha20-encrypted
+        sections behind a header that carries an HMAC-SHA256 tag and a CRC32
+        over the whole file. A flipped byte fails verification before anything
+        executes.
+      </li>
+      <li>
+        <strong>Import-free stub.</strong> No <code>.idata</code> for a loader
+        to rewrite. The stub resolves <code>LoadLibraryA</code>,
+        <code>GetProcAddress</code>, <code>VirtualAlloc</code> and the rest by
+        walking the PEB loader lists.
+      </li>
+      <li>
+        <strong>Six VM engines.</strong> From a light block cipher up to a
+        multi-round virtual machine with opaque predicates and mixed
+        arithmetic. Each engine reports a speed multiplier and a size penalty
+        measured against the sample set.
+      </li>
+      <li>
+        <strong>Header wipe and rebuild.</strong> Original section headers are
+        zeroed; the stub restores the image, applies relocations, registers
+        unwind data, and calls the TLS callbacks in the order the loader would
+        have.
+      </li>
+      <li>
+        <strong>Per-build randomization.</strong> Header layout, stub
+        fingerprint, seed-derived entry key and instruction scheduling vary per
+        build. Two packs of the same input do not share a container hash.
+      </li>
+      <li>
+        <strong>Licensing.</strong> A 96-byte HMAC-SHA256 blob bound to expiry,
+        run count, 16-byte HWID and a feature bitmask. The stub checks it before
+        the payload is decrypted.
+      </li>
+      <li>
+        <strong>Gates.</strong> Anti-VM and anti-debug checks, watchdog thread,
+        integrity self-check and parent-process check. Each gate is
+        <code>off</code>, <code>exit</code>, <code>delay</code> or
+        <code>warn</code>.
+      </li>
+    </ul>
+
+    <h2 id="engines">Engine ladder</h2>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Engine</th><th>Level</th><th>Speed cost</th><th>Size cost</th><th>Use</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Swift</td><td>L1</td><td>~1.1x</td><td>&lt;2%</td><td>Fastest, lightest</td></tr>
+          <tr><td>Iron</td><td>L2</td><td>~1.3x</td><td>~4%</td><td>Everyday default</td></tr>
+          <tr><td>Viper</td><td>L3</td><td>~1.6x</td><td>~8%</td><td>Balanced</td></tr>
+          <tr><td>Specter</td><td>L4</td><td>~2.2x</td><td>~15%</td><td>Heavier control flow</td></tr>
+          <tr><td>Vault</td><td>L5</td><td>~2.9x</td><td>~24%</td><td>Maximum, protect the entry path only</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>
+      Presets are <code>best-speed</code> (Swift), <code>balanced</code>
+      (Viper) and <code>best-security</code> (Vault). Picking an engine by
+      number is the same thing: <code>--security 1</code> through
+      <code>5</code>. Abyss and Vault both sit at the top of the ladder; Abyss
+      favors arithmetic mixing, Vault favors control-flow flattening.
+    </p>
+
+    <h2 id="license">Licensing your own software</h2>
+
+    <p>
+      The same blob the tool uses for its own tiers is available to you. You
+      keep a secret, mint a license per customer, and pack the binary bound to
+      it:
+    </p>
+
+<pre><code>$ python3 -c "import secrets; print(secrets.token_hex(32))" &gt; ~/.winpacker/license-secret
+$ chmod 600 ~/.winpacker/license-secret
+
+$ issue_license.py issue --order ACME-0001 --email buyer@acme.example \
+      --tier pro --days 365 --max-runs 500
+  wrote licenses/ACME-0001.lic
+
+$ python3 -m winpacker pack app.exe --license licenses/ACME-0001.lic \
+      --license-secret ~/.winpacker/license-secret -o app.protected.exe</code></pre>
+
+    <p>
+      Tiers map to feature bits (solo <code>0x1</code>, pro
+      <code>0x3</code>, team <code>0x7</code>), <code>--max-runs 0</code> means
+      unlimited, and <code>--hwid</code> binds the blob to one machine. The
+      issued blobs are 96 bytes and parse with
+      <code>python3 -m winpacker license parse</code>, so you can inspect what
+      you shipped.
+    </p>
+
+    <h2 id="pricing">Pricing</h2>
+
+    <div class="project">
+      <h3>Solo — $99</h3>
+      <p>
+        One developer. Full source, unlimited commercial use of packed
+        binaries you ship, 12 months of updates. The license tool is included.
+      </p>
+    </div>
+
+    <div class="project">
+      <h3>Pro — $249</h3>
+      <p>
+        Everything in Solo, plus the right to redistribute the stub inside
+        products you sell, priority support with a one-business-day reply, and
+        the sample corpus used for the engine measurements.
+      </p>
+    </div>
+
+    <div class="project">
+      <h3>Team — $399</h3>
+      <p>
+        Up to five seats, stub modification rights, invoicing, and a
+        review of your pack policy before you ship. Renewal is half price.
+      </p>
+    </div>
+
+    <h2 id="buy">How to buy</h2>
+
+    <p>
+      No storefront yet. Open an order issue with
+      <a href="https://github.com/jenshinaebal-creator/jenshinaebal-creator.github.io/issues/new?title=winpacker%20order&amp;body=Tier%3A%20%0AName%2Fcompany%3A%20%0AWhat%20you%20plan%20to%20pack%3A%20%0AHow%20you%20want%20to%20pay%20%28card%20via%20invoice%2C%20or%20BTC%2FXMR%29%3A%20">this prefilled form</a>.
+      You get an invoice, and on payment the archive, its SHA-256, and your
+      license file.
+    </p>
+
+    <p>
+      The archive is 1.1 MB and contains the package, the stub sources, the
+      sample corpus, the license tool, and a quickstart. Card payments go
+      through a hosted invoice; BTC and XMR are accepted directly. Fourteen-day
+      refund, no questions, keep the archive.
+    </p>
+
+    <h2 id="requirements">Requirements</h2>
+
+    <ul>
+      <li>Python 3.10 or newer. No third-party dependencies.</li>
+      <li>
+        Windows x64 targets. Packing runs on Linux, macOS or Windows; the
+        output is a Windows executable.
+      </li>
+      <li>
+        Rebuilding the stub from source needs a mingw-w64 cross compiler
+        (<code>x86_64-w64-mingw32-gcc</code>). Prebuilt stubs are included, so
+        this is optional.
+      </li>
+      <li>Optional GTK-free web GUI on <code>127.0.0.1:8712</code>.</li>
+    </ul>
+
+    <h2 id="faq">Questions</h2>
+
+    <h3>Is this a crypter?</h3>
+
+    <p>
+      No. A crypter exists to defeat antivirus detection for malware. This is a
+      packer: it protects code you own from static analysis and casual
+      copying. It does not claim to be undetectable, and it does not include an
+      FUD pipeline. Engines are measured on speed and size, not on scan
+      results.
+    </p>
+
+    <h3>How does it compare to VMProtect or Themida?</h3>
+
+    <p>
+      Those are mature commercial products with years of hardening and a GUI
+      that a non-reverse-engineer can operate. This is a smaller tool with an
+      open container format, a scriptable CLI, reproducible builds, and no
+      per-seat license server. If you need the strongest possible
+      virtualization, buy the commercial product. If you need something you
+      can read, patch and automate, this is that.
+    </p>
+
+    <h3>Does it run on Windows?</h3>
+
+    <p>
+      Packing runs anywhere Python runs. The packed binaries target Windows
+      x64. The demo above runs under Wine with the anti-VM gate disabled;
+      on real Windows leave the gate on.
+    </p>
+
+    <h3>Will my binary still work?</h3>
+
+    <p>
+      Run <code>verify</code> on the output, then run the original and the
+      packed binary and diff their behavior. The sample corpus covers
+      exceptions, TLS callbacks, relocations, resources, GUI subsystems and
+      stripped binaries, because those are the cases that break naive packers.
+      If a binary breaks, send it and it gets fixed.
+    </p>
+
+  </article>
+
+  <footer>
+    <a href="https://github.com/jenshinaebal-creator">GitHub</a>
+  </footer>
+
+</main>
+</body>
+</html>

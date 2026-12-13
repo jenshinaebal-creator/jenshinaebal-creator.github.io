@@ -1,0 +1,47 @@
+$ python3 -m winpacker pack samples/bin/64/hello_console.exe \
+      --engine viper --anti-vm off --anti-debug off --no-watchdog -o hello.packed.exe
+  packed samples/bin/64/hello_console.exe -> hello.packed.exe
+    architecture      : x64
+    subsystem         : console
+    input size        : 17,408 bytes
+    output size       : 70,880 bytes (4.07x)
+    stub size         : 60,416 bytes
+    container         : 10,464 bytes
+    payload image     : 49,152 bytes
+    section bytes     : 8,422 stored / 16,384 plain
+    container entropy : 7.970 bits/byte
+    vm engine         : Viper (L3)
+    stub fingerprint  : 0x954856CA
+    entry key         : 0xD924EDB8
+    vm program        : 281 bytes
+    policy            : wipe-header, integrity, tls, vm
+    hmac              : ok
+    seed              : 1028046065
+
+$ python3 -m winpacker verify hello.packed.exe
+  valid container: hello.packed.exe
+    file size     : 70,880 bytes
+    stub          : 60,416 bytes
+    container     : 10,464 bytes
+    payload image : 49,152 bytes @ 0x140000000
+    sections      : 10
+    vm engine     : ?
+    compressed    : yes
+    section bytes : 8,422 stored / 16,384 plain
+    vm program    : 281 bytes
+    license       : 0 bytes
+    hmac          : ok
+    entropy       : 7.970 bits/byte
+    policy        : wipe-header, integrity, tls, vm
+
+$ wine samples/bin/64/hello_console.exe    # original, 17,408 bytes
+  hello_console: line one
+  hello_console: line two
+  hello_console: line three
+  hello_console: marker=OLPK_MARK_HELLO_CONSOLE_7Q2Z
+
+$ wine hello.packed.exe                    # repacked, 70,880 bytes
+  hello_console: line one
+  hello_console: line two
+  hello_console: line three
+  hello_console: marker=OLPK_MARK_HELLO_CONSOLE_7Q2Z
