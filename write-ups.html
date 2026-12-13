@@ -21,6 +21,24 @@
     <p class="tagline">Long-form notes from taking software apart.</p>
   </header>
 
+  <section aria-labelledby="packing">
+    <h2 id="packing">Windows internals</h2>
+
+    <a class="project" href="write-ups/pe-packing.html">
+      <h3>Packing a Windows PE without breaking it</h3>
+      <p>
+        Four structures cause almost every packer failure — TLS callbacks,
+        unwind tables, the relocation directory entry, and the header the loader
+        still reads after you map the image — and all four fail identically:
+        exit code zero, no output, nothing in the log. Notes from building
+        winpacker.
+      </p>
+      <p class="facts">
+        2026-12-13 &middot; Windows x64 &middot; mingw-w64
+      </p>
+    </a>
+  </section>
+
   <section aria-labelledby="sober">
     <h2 id="sober">Sober</h2>
 

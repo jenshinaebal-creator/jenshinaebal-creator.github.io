@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Packing a Windows PE without breaking it | Write-ups</title>
+<meta name="description" content="What separates a packer that works from one that silently kills the process: TLS callbacks, unwind tables, relocation directories, and the loader behaviour you have to reimplement when you own the entry point.">
+<link rel="stylesheet" href="../assets/site.css">
+</head>
+<body>
+<main class="wide article">
+
+  <nav class="tabs" aria-label="Sections">
+    <a href="../index.html">About</a>
+    <a href="../index.html#projects">Projects</a>
+    <a href="../write-ups.html" aria-current="page">Write-ups</a>
+  </nav>
+
+  <p class="corner-note">
+    <span>Notes &middot; PE packing</span>
+    <span>from building winpacker</span>
+    <span>2026-12-13 &middot; Windows x64 &middot; mingw-w64</span>
+  </p>
+
+  <h1>Packing a Windows PE without breaking it</h1>
+
+  <p class="lede">
+    Writing a packer that produces a file is easy. Writing one whose output
+    does not silently die is the whole job. Four structures cause almost every
+    failure, and all four fail the same way: exit code zero, no output, nothing
+    in the event log.
+  </p>
+
+  <nav class="toc" aria-label="Contents">
+    <h2>Contents</h2>
+    <ol>
+      <li><div><a href="#imports">Imports are not the problem</a><span class="blurb">Why an import-free stub is the easy half.</span></div></li>
+      <li><div><a href="#tls">TLS callbacks run before your code thinks they do</a><span class="blurb">The loader's first pass, and why manual mapping loses it.</span></div></li>
+      <li><div><a href="#unwind">x64 unwinding is metadata, and metadata does not survive the copy</a><span class="blurb">RtlAddFunctionTable, or: exceptions become process death.</span></div></li>
+      <li><div><a href="#reloc">The relocation directory entry is not the relocation bytes</a><span class="blurb">Two different things, usually confused, one usually wiped.</span></div></li>
+      <li><div><a href="#headers">A wiped header breaks the loader, not the analyst</a><span class="blurb">What to save before you zero it.</span></div></li>
+      <li><div><a href="#verify">The test that actually proves it</a><span class="blurb">Compare behaviour, not hashes.</span></div></li>
+    </ol>
+  </nav>
+
+  <section>
+    <h2 id="imports">Imports are not the problem</h2>
+
+    <p>
+      Every packer tutorial starts with the import table, because the import
+      table is what a debugger shows first. It is also the least interesting
+      part. Resolving imports without a loader means walking the PEB, and that
+      is a solved recipe:
+    </p>
+
+<pre><code>PPEB ppeb = (PPEB)__readgsqword(0x60);
+PPEB_LDR_DATA ldr = ppeb-&gt;Ldr;
+LIST_ENTRY *head = &amp;ldr-&gt;InMemoryOrderModuleList;
+for (LIST_ENTRY *e = head-&gt;Flink; e != head; e = e-&gt;Flink) {
+    LDR_DATA_TABLE_ENTRY *mod =
+        CONTAINING_RECORD(e, LDR_DATA_TABLE_ENTRY, InMemoryOrderLinks);
+    // mod-&gt;DllBase, mod-&gt;BaseDllName — match by hash, not by string
+}</code></pre>
+
+    <p>
+      Match module and symbol names by a compile-time hash rather than
+      <code>strcmp</code>, so the stub contains no readable import names at all.
+      Then parse each module's export directory: <code>AddressOfNames</code>,
+      <code>AddressOfNameOrdinals</code>, <code>AddressOfFunctions</code>,
+      bearing in mind that a forwarder's RVA points into the export directory
+      itself, not into code. That catches most people once.
+    </p>
+
+    <p>
+      Once that works, the packed binary runs. It runs until the payload does
+      anything real — and that is where the other three structures matter.
+    </p>
+  </section>
+
+  <section>
+    <h2 id="tls">TLS callbacks run before your code thinks they do</h2>
+
+    <p>
+      A PE can register callbacks that the loader invokes on thread attach,
+      including one call on the initial thread before the entry point. The
+      static CRT uses this to initialise thread-local storage. A C++ program
+      with a global object that has a constructor is relying on it.
+    </p>
+
+    <p>
+      The callbacks live in <code>IMAGE_DIRECTORY_ENTRY_TLS</code>: a
+      <code>IMAGE_TLS_DIRECTORY</code> whose <code>AddressOfCallBacks</code>
+      points at a null-terminated array of absolute virtual addresses. Two
+      things break naive packers here.
+    </p>
+
+    <p>
+      First, that array holds <strong>absolute addresses</strong>, not RVAs. If
+      the image is mapped at a different base than its preferred one, the array
+      has to be rebased before it is called, and the array itself is inside the
+      image you are about to decrypt — so the values cannot be read until after
+      mapping, which is after you needed to know where the array was. Save the
+      directory RVA and the preferred base from the file, then fix up the array
+      in the mapped image before invoking it.
+    </p>
+
+    <p>
+      Second, and this is the one that costs an afternoon: the sequence is
+      <em>map, relocate, register unwind data, then call TLS callbacks, then
+      jump to the entry point</em>. Calling them earlier works for a program
+      that does nothing, and fails for a program that does anything, because
+      the first callback tends to reach into a C++ runtime that expects its
+      exception machinery to exist.
+    </p>
+  </section>
+
+  <section>
+    <h2 id="unwind">x64 unwinding is metadata, and metadata does not survive the copy</h2>
+
+    <p>
+      On x86-64, Windows does not walk the stack frame by frame to unwind. It
+      looks up a <code>RUNTIME_FUNCTION</code> entry — start RVA, end RVA,
+      unwind-info RVA — in the <code>.pdata</code> section, indexed through the
+      exception directory. The OS builds that index when the loader maps an
+      image. When you map an image yourself, no index exists.
+    </p>
+
+    <p>
+      The consequence is not a crash at the call site. It is this: the payload
+      throws, the dispatcher cannot find a handler, the process is terminated
+      with a message box or nothing at all, and if you launched it from a script
+      the exit code is whatever the stub already set. You get a working
+      program with one broken code path and no evidence.
+    </p>
+
+    <p>
+      The fix is one call, but the arguments have to be exactly right:
+    </p>
+
+<pre><code>// base = mapped image, count and table come from the exception directory.
+// The table must be the entry's RVA, not the section's: a packer that
+// concatenates sections can leave .pdata non-contiguous.
+RtlAddFunctionTable((PRUNTIME_FUNCTION)(base + excDir-&gt;VirtualAddress),
+                    excDir-&gt;Size / sizeof(RUNTIME_FUNCTION),
+                    (DWORD64)base);</code></pre>
+
+    <p>
+      Two follow-ons. <code>RtlAddFunctionTable</code> must be called before the
+      first callback and the first jump, so the stub needs it resolved in the
+      same PEB pass as everything else. And the entries are RVAs relative to
+      the mapped base, so they stay valid without rebasing — but only if you
+      mapped the image at a base whose low 32 bits match the preferred one, or
+      you rebuild them. Getting this wrong produces a binary that runs until
+      the first <code>try</code>.
+    </p>
+  </section>
+
+  <section>
+    <h2 id="reloc">The relocation directory entry is not the relocation bytes</h2>
+
+    <p>
+      Packing usually involves zeroing the original headers, both to stop a
+      disassembler from having a tidy map and to stop a scanner from reading
+      the section table. The data directories live in those headers. The
+      relocation <em>blocks</em> live in <code>.reloc</code> and are unaffected.
+    </p>
+
+    <p>
+      So a stub that restores sections and applies fixups from a copy of the
+      blocks it saved still loses the case where the image cannot be mapped at
+      its preferred base and something asks <code>LdrRelocateImage</code> or the
+      ASLR path to do it: the loader looks up the directory entry, finds zero,
+      and reports the image as having no relocations. A DLL then cannot be
+      rebased; an EXE launched with a conflicting base fails to load.
+    </p>
+
+    <p>
+      Save the directory entry before the wipe and write it back into the
+      shadow headers the stub keeps in memory. The bytes and the pointer to the
+      bytes are separate obligations.
+    </p>
+  </section>
+
+  <section>
+    <h2 id="headers">A wiped header breaks the loader, not the analyst</h2>
+
+    <p>
+      Wiping <code>e_lfanew</code> and the section table is the part that looks
+      like protection and mostly is theatre. It also breaks three things you
+      probably need:
+    </p>
+
+    <ul>
+      <li>
+        <strong>Resources.</strong> <code>IMAGE_DIRECTORY_ENTRY_RESOURCE</code>
+        is an RVA in the header. Zero the header and a payload that loads its
+        own icon, manifest or version info finds nothing. Anything using
+        <code>FindResource</code> returns null.
+      </li>
+      <li>
+        <strong>Load config.</strong> The security cookie, SafeSEH and CFG
+        metadata all live behind a directory entry. Losing it turns a mitigated
+        binary into an unmitigated one — often still working, quietly weaker.
+      </li>
+      <li>
+        <strong>Your own verification.</strong> If the tool cannot read its own
+        output, the tool cannot prove its own output is correct.
+      </li>
+    </ul>
+
+    <p>
+      The usual resolution is to keep a shadow copy of every directory entry
+      the stub needs, restore them into a private header buffer at runtime, and
+      leave the on-disk headers as zeros. The loader does not need the file's
+      headers once the image is mapped; it needs the mapped image's headers.
+    </p>
+  </section>
+
+  <section>
+    <h2 id="verify">The test that actually proves it</h2>
+
+    <p>
+      Comparing hashes proves nothing. Comparing file sizes proves nothing.
+      The only meaningful test is behavioural: run the original, capture stdout,
+      stderr and the exit code; run the packed copy, capture the same three;
+      compare.
+    </p>
+
+<pre><code>$ wine samples/bin/64/hello_console.exe   # original, with loader fixme noise
+$ wine hello.packed.exe                   # packed, no fixme noise at all</code></pre>
+
+    <p>
+      The absence of <code>fixme:</code> lines in the second run is itself
+      evidence: Wine prints them while resolving an import table, and the stub
+      has none. Both runs print the same four payload lines and both exit 0.
+    </p>
+
+    <p>
+      A corpus matters more than a single sample. The cases that break packers
+      are not the happy path: a binary with a C++ exception in a hot path, one
+      with TLS callbacks that touch global state, one with relocations and a
+      non-default base, one with resources, a GUI subsystem binary, and a
+      stripped binary with no symbols to fall back on. If the corpus passes and
+      the single sample passes, you have a packer; if only the sample passes,
+      you have a demo.
+    </p>
+
+    <p>
+      One more trap, cheap to mention: anti-VM and anti-debug gates that
+      terminate the process are indistinguishable from a broken packer when you
+      test under Wine. Turn the gates off to test the packing logic, and turn
+      them back on to test the gates — two different questions, two different
+      runs.
+    </p>
+  </section>
+
+  <footer>
+    <a href="https://github.com/jenshinaebal-creator">GitHub</a>
+  </footer>
+
+</main>
+</body>
+</html>
