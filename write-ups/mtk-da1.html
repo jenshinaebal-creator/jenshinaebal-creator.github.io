@@ -1,0 +1,465 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A heap exploit in the MT6789 Download Agent | Write-ups</title>
+<meta name="description" content="Bypassing patched MediaTek DA1 protections on the MT6789: an XML node overflow, a type-5 node callback, and a patched DA2 that accepts a dummy SLA key.">
+<link rel="stylesheet" href="../assets/site.css">
+</head>
+<body>
+<main class="wide article">
+
+  <nav class="tabs" aria-label="Sections">
+    <a href="../index.html">About</a>
+    <a href="../index.html#projects">Projects</a>
+    <a href="../write-ups.html" aria-current="page">Write-ups</a>
+  </nav>
+
+  <p class="corner-note">
+    <span>Notes &middot; MediaTek exploit</span>
+    <span>custom DA1 heap overflow on MT6789</span>
+    <span>2026-12-17 &middot; MT6789 / Helio G99 &middot; ARMv7 &middot; mtkclient</span>
+  </p>
+
+  <h1>A heap exploit in the MT6789 Download Agent</h1>
+
+  <p class="lede">
+    The published MediaTek exploits were patched on this device. The Download
+    Agent's XML parser still had a heap overflow in it, and the XML tree
+    cleanup path was a clean way from a corrupted node to a function pointer.
+    Combined with a patched stage-2 DA that accepts a dummy SLA key, it gets
+    the host from preloader mode to writing partitions without touching the
+    bootrom.
+  </p>
+
+  <nav class="toc" aria-label="Contents">
+    <h2>Contents</h2>
+    <ol>
+      <li><div><a href="#target">Target and why the usual exploits stop</a><span class="blurb">MT6789, SLA/SBC/DAA enabled, carbonara and HeapBait patched.</span></div></li>
+      <li><div><a href="#overflow">Corrupting the XML tree</a><span class="blurb">DEBUG:DRAM-REPAIR, MEM:// endpoints, and an unchecked 0x1000-byte chunk.</span></div></li>
+      <li><div><a href="#type5">The fake type-5 node</a><span class="blurb">Node layout, cleanup dispatch at 0x20729c, and shellcode at 0x2e933c.</span></div></li>
+      <li><div><a href="#shellcode">What the shellcode patches</a><span class="blurb">DA1's embedded DA2 hash, the watchdog, the heap free list, and the return value.</span></div></li>
+      <li><div><a href="#da2">Booting a DA2 that accepts dummy SLA</a><span class="blurb">Stubbing the SLA verifier at 0x40007d20 and making DA1 accept the hash.</span></div></li>
+      <li><div><a href="#host">Host-side mtkclient work</a><span class="blurb">HS2000 handshake patches, streaming writes, and a raw write-partitions command.</span></div></li>
+      <li><div><a href="#results">What the logs show</a><span class="blurb">A worked chain, plus the DA2 transport limits that remain.</span></div></li>
+    </ol>
+  </nav>
+
+  <section>
+    <h2 id="target">Target and why the usual exploits stop</h2>
+
+    <p>
+      The device is a MediaTek MT6789 / MT8781V (Helio G99). In preloader mode
+      the target advertises HW code <code>0x1208</code> and target config
+      <code>0x7</code>: SBC, SLA, and DAA all enabled, SWJTAG disabled, and
+      memory protect commands blocked at the preloader boundary. The preloader
+      accepts a stage-1 Download Agent (<code>DA_BR.bin</code> extracted from
+      the firmware), loads it at <code>0x200000</code>, and hands it the USB
+      protocol.
+    </p>
+
+    <p>
+      Two off-the-shelf routes stop immediately. The known carbonara check
+      prints <code>V6 Device is patched against carbonara :(</code>, and
+      HeapBait reports <code>Device is patched against HeapBait</code>. Both
+      are version-specific preloader/DA paths and both were closed here.
+      Rather than fight a patched preloader bug, the target moved one stage up:
+      to the XML command parser inside the stage-1 Download Agent itself.
+    </p>
+
+    <p>
+      DA1 is ARM code running from the preloader-supplied loader region. It
+      parses host commands as XML, keeps a heap for command arguments and XML
+      nodes, and enforces a SHA-256 hash over the stage-2 DA before it will
+      boot it. That gives two independent things to beat: memory corruption in
+      the XML parser, and the integrity chain from DA1 to DA2.
+    </p>
+  </section>
+
+  <section>
+    <h2 id="overflow">Corrupting the XML tree</h2>
+
+    <p>
+      The entry point is <code>CMD:DEBUG:DRAM-REPAIR</code>. In normal use it
+      takes two file arguments, and the reference implementation passes
+      <code>MEM://</code> endpoints instead of host filenames. The command is
+      issued with a deliberately tiny XML document:
+    </p>
+
+<pre><code>CMD:DEBUG:DRAM-REPAIR
+  arg: &lt;target_file&gt;MEM://0x2000:0x10&lt;/target_file&gt;
+       &lt;param_file&gt;MEM://0x1000:0x10&lt;/param_file&gt;</code></pre>
+
+    <p>
+      The small document matters for heap layout. It leaves the parser's first
+      node allocated at a predictable address, <code>0x2e8b7c</code> (node
+      payload at <code>0x2e8b88</code>), right next to the buffer the transfer
+      handler uses for the tiny allocation at <code>0x2e8b3c</code>. The
+      handler answers the <code>DEBUG:DRAM-REPAIR</code> request with a
+      <code>DwnFile</code>, after which the host goes through the normal
+      download size negotiation: it acknowledges a length of
+      <code>0xFFFFFFFF</code>, acknowledges zero, and sends a single
+      0x1000-byte chunk. Every step gets an <code>OK</code>.
+    </p>
+
+    <p>
+      The transfer path does not clamp what it accepts against the tiny
+      <code>MEM://</code> allocation. The 0x1000-byte chunk lands at
+      <code>0x2e8b3c</code> and runs straight over the neighbouring XML tree.
+      Nothing crashes yet, because the overwritten structures are only read
+      when the command is torn down. To trigger that teardown the host aborts
+      the ongoing 4 GB transfer with <code>ERR\0</code>; DA1 emits a protocol
+      <code>ERR</code>, frees the corrupted XML document, and walks into the
+      fake node.
+    </p>
+
+    <p>
+      The overflow chunk is generated by a small build script and is laid out
+      relative to <code>p = 0x2e8b3c</code>:
+    </p>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Offset from p</th>
+            <th>Address</th>
+            <th>Contents</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>0x00..0x03</code></td>
+            <td><code>0x2e8b3c</code></td>
+            <td>Tiny allocation user bytes (<code>AAAA</code>)</td>
+          </tr>
+          <tr>
+            <td><code>0x04..0x0f</code></td>
+            <td><code>0x2e8b40</code></td>
+            <td>Free remainder header, reclaimed by the shellcode repair</td>
+          </tr>
+          <tr>
+            <td><code>0x40..0x4b</code></td>
+            <td><code>0x2e8b7c</code></td>
+            <td>Malloc header of the real root XML node</td>
+          </tr>
+          <tr>
+            <td><code>0x4c..0x7b</code></td>
+            <td><code>0x2e8b88</code></td>
+            <td>Fake XML node (type 5), payload at node + 0x4c</td>
+          </tr>
+          <tr>
+            <td><code>0x800</code></td>
+            <td><code>0x2e933c</code></td>
+            <td>Shellcode entry (<code>p + 0x800</code>)</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section>
+    <h2 id="type5">The fake type-5 node</h2>
+
+    <p>
+      XML nodes are a small tagged struct. Type 5 is one of the node kinds
+      whose cleanup handler at <code>0x20729c</code> reaches a function
+      pointer stored at offset <code>0x1c</code> from the node and calls it.
+      The fake node replaces the root node payload at <code>0x2e8b88</code>
+      with a 48-byte structure:
+    </p>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Offset</th>
+            <th>Field</th>
+            <th>Value</th>
+            <th>Purpose</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>+0x00</code></td>
+            <td>type</td>
+            <td><code>5</code></td>
+            <td>Selects the type-5 cleanup path</td>
+          </tr>
+          <tr>
+            <td><code>+0x04</code></td>
+            <td>next</td>
+            <td><code>0</code></td>
+            <td>No sibling traversal</td>
+          </tr>
+          <tr>
+            <td><code>+0x08</code></td>
+            <td>prev</td>
+            <td><code>0</code></td>
+            <td>No sibling traversal</td>
+          </tr>
+          <tr>
+            <td><code>+0x0c</code></td>
+            <td>parent</td>
+            <td><code>0</code></td>
+            <td>Stops upward walk</td>
+          </tr>
+          <tr>
+            <td><code>+0x10</code></td>
+            <td>child</td>
+            <td><code>0</code></td>
+            <td>Stops recursive traversal</td>
+          </tr>
+          <tr>
+            <td><code>+0x14</code></td>
+            <td>last</td>
+            <td><code>0</code></td>
+            <td>Unused on the chosen path</td>
+          </tr>
+          <tr>
+            <td><code>+0x18</code></td>
+            <td>arg</td>
+            <td><code>0x41414141</code></td>
+            <td>Non-zero argument</td>
+          </tr>
+          <tr>
+            <td><code>+0x1c</code></td>
+            <td>fn</td>
+            <td><code>0x2e933c</code></td>
+            <td>Shellcode entry point</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>
+      The zero child pointer is the important part of the layout. The cleanup
+      walker sees a node with no children and never dereferences anything
+      beyond the fake node and the chain that led to it. The shellcode itself
+      sits at offset <code>0x800</code> inside the same chunk, so
+      <code>p + 0x800 = 0x2e933c</code> is both where it was written and where
+      the callback jumps.
+    </p>
+  </section>
+
+  <section>
+    <h2 id="shellcode">What the shellcode patches</h2>
+
+    <p>
+      The payload is assembled for ARM with Keystone and is deliberately
+      small. It does four jobs and returns in a way that keeps DA1's command
+      processor alive.
+    </p>
+
+    <p>
+      <strong>1. Replace DA1's expected DA2 hash.</strong> DA1 keeps the
+      expected SHA-256 of its stage-2 payload at <code>0x262e90</code>. The
+      build script computes SHA-256 over the patched DA2, verifies the 32-byte
+      digest appears exactly once in the shellcode image, and the payload
+      copies those eight words from a literal pool into <code>0x262e90</code>.
+      From here on, DA1's own integrity check will accept the modified DA2.
+    </p>
+
+<pre><code>movw r0, #0x2e90
+movt r0, #0x0026          @ 0x262e90: expected DA2 SHA-256
+adr  r1, src_hash
+ldmia r1!, {r2-r9}
+stmia r0!, {r2-r9}        @ install hash of da2_sla_patched.bin</code></pre>
+
+    <p>
+      <strong>2. Touch the watchdog register.</strong> It writes
+      <code>0x22000064</code> to <code>0x10007000</code> (the WDT base the
+      preloader reported) before continuing.
+    </p>
+
+    <p>
+      <strong>3. Repair the heap free list.</strong> The overflow smashed the
+      allocator links around the tiny allocation. The shellcode restores a
+      consistent doubly-linked pair around <code>0x2e8b30</code> and
+      <code>0x2df40c</code>, writing <code>0x2df40c</code> and
+      <code>0x2df4d0</code> into the former and linking both directions back
+      to <code>0x2e8b30</code>. The allocator survives the rest of the
+      session instead of crashing on the next command.
+    </p>
+
+<pre><code>movw r0, #0x8b30
+movt r0, #0x002e          @ 0x2e8b30
+movw r1, #0xf40c
+movt r1, #0x002d          @ 0x2df40c
+str  r1, [r0]
+str  r1, [r0, #4]
+movw r2, #0xf4d0
+str  r2, [r0, #8]
+str  r0, [r1]
+str  r0, [r1, #4]</code></pre>
+
+    <p>
+      <strong>4. Return an error that keeps the loop alive.</strong> The last
+      instructions clear <code>r4</code>, load <code>r7 = 0xc0010003</code>,
+      and return. DA1's command handler maps that status to
+      <code>ERR!UNSUPPORTED</code> and sends a normal
+      <code>CMD:END/ERR!UNSUPPORTED</code> frame, then returns to
+      <code>CMD:START</code> ready for the next command. Returning success
+      would not have worked here; the teardown path is what invoked the fake
+      node, and the error status is what lets the host finish that teardown
+      cleanly and negotiate the next command.
+    </p>
+  </section>
+
+  <section>
+    <h2 id="da2">Booting a DA2 that accepts dummy SLA</h2>
+
+    <p>
+      With DA1's hash slot patched, the host sends <code>CMD:BOOT-TO</code>
+      targeting <code>0x40000000</code>, the address DA1 uses for stage 2, and
+      uploads a 353,148-byte image: <code>da2_sla_patched.bin</code>. The only
+      change from the stock DA2 is at file offset <code>0x7D20</code>. The
+      original eight bytes are asserted by the build script and replaced with:
+    </p>
+
+<pre><code>mov r0, #0
+bx  lr</code></pre>
+
+    <p>
+      Encoded as <code>0000a0e31eff2fe1</code>, this stubs the SLA verifier
+      that sits at virtual address <code>0x40007d20</code> once stage 2 is
+      loaded. When mtkclient runs SLA auth with no valid key and sends the
+      dummy 0x100-byte block, the stubbed verifier returns success and DA2
+      prints <code>SLA Signature was accepted.</code> The integrity chain is
+      broken in two places: DA1 accepts the modified DA2 because its expected
+      hash was rewritten, and DA2 accepts the host because its signature
+      verifier was removed.
+    </p>
+
+    <p>
+      Because DA1's command loop is still alive after the shellcode return, no
+      reconnect is needed between the exploit and the <code>BOOT-TO</code>
+      upload. The host patches out its own extension handling after stage 2
+      boots so it does not try to run the stock DA1 <code>CUSTOM</code>
+      extension against a DA2 that does not expect it.
+    </p>
+
+    <p>
+      The two pieces are independent in principle, but they pair well: the
+      shellcode edits a hash inside DA1's memory, while the DA2 patch is a
+      static file edit. Neither requires recovering a MediaTek signing key, and
+      neither relies on the preloader bugs that carbonara and HeapBait used.
+    </p>
+  </section>
+
+  <section>
+    <h2 id="host">Host-side mtkclient work</h2>
+
+    <p>
+      A local copy of mtkclient carries the plumbing that drives the chain.
+      The script hooks the XML download agent and a few lower-level helpers:
+    </p>
+
+    <ul>
+      <li>
+        <strong>USB PID <code>0x2000</code> handshake.</strong> The target
+        enumerates on PID <code>0x2000</code> and does not finish the stock
+        HS2000 exchange on the first try. A patched <code>Port.py</code> retries
+        the <code>0xa0</code> start sequence and watches for the expected
+        <code>0x5ff5affa</code> response before declaring the device detected.
+      </li>
+      <li>
+        <strong>Preloader quirk.</strong> <code>get_meid</code> is skipped on
+        PID <code>0x2000</code>, and the device is treated as preloader rather
+        than BROM to keep the initialization path from walking into commands
+        this device does not answer.
+      </li>
+      <li>
+        <strong>Hooked <code>boot_to</code>.</strong> Replaces the normal
+        stage-2 upload with the exploit sequence: send the tiny XML
+        <code>DEBUG:DRAM-REPAIR</code>, acknowledge the oversized length,
+        send <code>overflow_chunk.bin</code>, abort with <code>ERR\0</code>,
+        validate the three-stage response (<code>ERR</code>,
+        <code>ERR!UNSUPPORTED</code>, <code>CMD:START</code>), then issue
+        <code>BOOT-TO</code> and upload the patched DA2.
+      </li>
+      <li>
+        <strong>Hooked <code>check_sla</code>.</strong> Confirms the stage-2
+        sequence and disables DA1 <code>CUSTOM</code> patching once the
+        patched DA2 is about to start.
+      </li>
+      <li>
+        <strong>Streaming <code>writeflash</code> and cached GPT.</strong>
+        Images are read from disk in 512-byte-aligned chunks while streaming
+        the DA download protocol instead of loading a full 64 MB image into
+        Python RAM. GPT lookups are cached so the table does not have to be
+        re-read for every partition.
+      </li>
+      <li>
+        <strong>Raw <code>WRITE-PARTITIONS</code> command.</strong> A custom
+        <code>handle_da_cmds</code> branch defines a virtual
+        <code>w __wp__</code> partition whose parameter names an image list.
+        The host sends a DA2-style XML <code>CMD:WRITE-PARTITIONS</code> with
+        a scatter file and a flash list, then answers the DA's
+        <code>CMD:DOWNLOAD-FILE</code> and <code>CMD:FILE-SYS-OPERATION</code>
+        requests itself, feeding only images that exist locally and returning
+        <code>NOEXISTS</code> for signature and verification files. A small
+        forbidden list blocks writes to <code>preloader</code>, <code>lk</code>,
+        <code>seccfg</code>, and <code>efuse</code>.
+      </li>
+    </ul>
+
+    <p>
+      The artifact builder is equally picky about verification. It asserts the
+      original SLA stub bytes at <code>0x7D20</code>, checks the shellcode
+      fits within <code>0x800</code> bytes, checks the patched DA2 SHA-256
+      appears once in the shellcode, and verifies the <code>adr</code>
+      instruction resolves to the literal hash offset before writing
+      <code>overflow_chunk.bin</code> and <code>shellcode_heap.bin</code>.
+    </p>
+  </section>
+
+  <section>
+    <h2 id="results">What the logs show</h2>
+
+    <p>
+      A successful run reads cleanly end to end in the DAXML log. The
+      preloader reports the MT6789 and loads <code>DA_BR.bin</code>. The
+      carbonara and HeapBait checks report patched. The exploit hook fires
+      at <code>0x40000000</code> with the 353,148-byte DA2. The DRAM-REPAIR
+      response is a <code>DwnFile</code>, the length, zero, and chunk
+      acknowledgements are all <code>OK</code>, the abort protocol frame is
+      <code>ERR</code>, the DA replies with
+      <code>&lt;result&gt;ERR!UNSUPPORTED&lt;/result&gt;</code> followed by
+      <code>CMD:START</code>, and the patched DA2 upload ends in
+      <code>EXPLOIT_STAGED_RES=True</code>. Stage 2 boots, prints
+      <code>SLA Signature was accepted.</code>, and dumps the full GPT.
+    </p>
+
+    <p>
+      Writing afterwards exposes the remaining friction, and it is in the DA2
+      transport rather than the exploit. A single session can read the table
+      and write small partitions in one <code>WRITE-PARTITIONS</code> batch;
+      the small-batch log completes all 27 entries, including the 51 MB
+      <code>md1img</code> image, and ends with <code>CMD:END</code> plus
+      <code>CMD:START</code>. Back-to-back streaming writes over the older
+      <code>CMD:WRITE-FLASH</code> path are less reliable: a 64 MB
+      <code>boot</code> write finishes and the device drops, or the first
+      large partition writes and the next transfer fails with
+      <code>xread: Wrong length</code> and a disconnect. The exploit itself
+      still does its job; the link stays up long enough to reach stage 2 with
+      a dummy SLA every time.
+    </p>
+
+    <p>
+      The interesting part is not that a patched MediaTek DA fell. It is where
+      it fell: in the parser and cleanup path that runs before the integrity
+      check, with the expected hash sitting in writable memory next to the
+      code that enforces it. Once the XML node's function pointer fired, the
+      rest of the chain was bookkeeping.
+    </p>
+  </section>
+
+  <footer>
+    <p><a href="../write-ups.html">All write-ups</a> &middot; <a href="https://github.com/jenshinaebal-creator">GitHub</a></p>
+  </footer>
+
+</main>
+</body>
+</html>

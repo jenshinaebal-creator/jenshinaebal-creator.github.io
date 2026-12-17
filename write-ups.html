@@ -56,6 +56,24 @@
     </a>
   </section>
 
+  <section aria-labelledby="mediatek">
+    <h2 id="mediatek">MediaTek</h2>
+
+    <a class="project" href="write-ups/mtk-da1.html">
+      <h3>A heap exploit in the MT6789 Download Agent</h3>
+      <p>
+        The published MediaTek exploits were patched on this device, so the
+        XML parser inside the stage-1 Download Agent became the target: an
+        unchecked DRAM-REPAIR transfer overwrites the XML tree, a fake type-5
+        node reaches shellcode, and the shellcode rewrites DA1's embedded DA2
+        hash to boot a stage-2 DA with the SLA verifier stubbed out.
+      </p>
+      <p class="facts">
+        2026-12-17 &middot; MT6789 / Helio G99 &middot; ARMv7 &middot; mtkclient
+      </p>
+    </a>
+  </section>
+
   <footer>
     <a href="https://github.com/jenshinaebal-creator">GitHub</a>
   </footer>
